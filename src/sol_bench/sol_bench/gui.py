@@ -18,7 +18,7 @@ def fmt(v,d=3):
     return f'{v:.{d}f}' if v is not None and math.isfinite(v) else '—'
 
 class Window:
-    def __init__(self,root,rig,folder):
+    def __init__(self,root,rig,folder,config_path):
         self.root,self.rig,self.folder=root,rig,folder
         self.state='观察'
         self.base=None
@@ -76,7 +76,7 @@ class Window:
             if rig.angle_min_deg < rig.angle_max_deg:
                 entry.insert(0, str(value))
             self.limit_inputs.append(entry)
-        ttk.Button(left, text='应用位置范围（本次）', command=lambda: self.action('limits')).pack(fill='x')
+        ttk.Button(left, text='保存并应用位置范围', command=lambda: self.action('limits')).pack(fill='x')
         self.limit_label = ttk.Label(left, text=self.limit_text())
         self.limit_label.pack(anchor='w')
         self.angle_label = ttk.Label(left, text='电机绝对角度：等待 CAN 反馈')
@@ -118,7 +118,7 @@ class Window:
         ctx=mp.get_context('spawn')
         self.commands=ctx.Queue();self.updates=ctx.Queue(12);self.events=ctx.Queue()
         self.stop=ctx.Event();self.quit=ctx.Event();self.heartbeat=ctx.Value('d',time.monotonic())
-        self.process=ctx.Process(target=run,args=(rig,str(folder),self.commands,self.updates,self.events,self.stop,self.quit,self.heartbeat))
+        self.process=ctx.Process(target=run,args=(rig,str(folder),self.commands,self.updates,self.events,self.stop,self.quit,self.heartbeat,config_path))
         self.process.start()
         self.bind_keys()
         root.protocol('WM_DELETE_WINDOW',self.close)
@@ -279,7 +279,7 @@ class Window:
                 elif typ=='limits':
                     self.rig = replace(self.rig, angle_min_deg=data[0], angle_max_deg=data[1])
                     self.limit_label.config(text=self.limit_text())
-                    self.status.set('本次位置范围已生效')
+                    self.status.set('位置范围已保存，下次启动自动加载')
                 elif typ=='applied':
                     self.params=data
                     try:self.applied=all(float(self.variables[k].get())==v for k,v in data.items())
@@ -337,12 +337,13 @@ def main():
     parser.add_argument('--config',required=True,help='现场台架配置 INI 文件')
     args=parser.parse_args()
     try:
-        rig=Rig.read(Path(args.config).expanduser())
+        config_path=Path(args.config).expanduser().resolve()
+        rig=Rig.read(config_path)
         folder=desktop()/'SOL电机调试记录'
         folder.mkdir(parents=True,exist_ok=True)
     except (ValueError,OSError,KeyError,configparser.Error) as e: parser.error(str(e))
     root=tk.Tk()
-    Window(root,rig,folder)
+    Window(root,rig,folder,config_path)
     root.mainloop()
 
 if __name__=='__main__':

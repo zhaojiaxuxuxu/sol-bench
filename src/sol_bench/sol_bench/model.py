@@ -1,6 +1,10 @@
 """Control quantities use N, rad, rad/s and seconds."""
 import configparser
 import math
+import os
+import re
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from dataclasses import dataclass, asdict, fields
 
 @dataclass(frozen=True)
@@ -19,6 +23,36 @@ class Rig:
     max_velocity_rad_s: float
     feedback_timeout_ms: float
     baseline_tolerance_n: float
+
+    def save_limits(self, path):
+        path = Path(path)
+        lines = path.read_bytes().decode('utf-8-sig').splitlines(keepends=True)
+        start = next((i for i, line in enumerate(lines) if line.strip() == '[sol]'), None)
+        if start is None:
+            raise ValueError('现场配置缺少 [sol]，位置范围未保存')
+        end = next((i for i in range(start + 1, len(lines))
+                    if lines[i].lstrip().startswith('[')), len(lines))
+        section = ''.join(lines[start:end])
+        for key in ('angle_min_deg', 'angle_max_deg'):
+            pattern = rf'^([ \t]*{key}[ \t]*[=:][ \t]*)[^\r\n]*'
+            section, count = re.subn(pattern, lambda m: m[1] + str(getattr(self, key)),
+                                     section, flags=re.MULTILINE | re.IGNORECASE)
+            if count == 0:
+                section = section.rstrip('\r\n') + f'\n{key} = {getattr(self, key)}\n'
+        temp = None
+        try:
+            with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+                temp = Path(stream.name)
+                stream.write((''.join(lines[:start]) + section + ''.join(lines[end:])).encode())
+                stream.flush()
+                os.fsync(stream.fileno())
+            if Rig.read(temp) != self:
+                raise ValueError('现场配置已变化，请重启后再保存位置范围')
+            temp.chmod(path.stat().st_mode)
+            os.replace(temp, path)
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
 
     @classmethod
     def read(cls, path):

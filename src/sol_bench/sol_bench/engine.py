@@ -9,7 +9,7 @@ from .record import Record,record_applied
 
 JOBS={'pos':'正向点动','neg':'负向点动','track':'拉力跟踪'}
 
-def run(rig, root, commands, updates, events, stop, quit_event, heartbeat):
+def run(rig, root, commands, updates, events, stop, quit_event, heartbeat, config_path):
     from .transport import Transport
     bus=None
     rec=None
@@ -80,7 +80,9 @@ def run(rig, root, commands, updates, events, stop, quit_event, heartbeat):
                         low, high = args
                         if not -720 < low < math.degrees(bus.angle) < high < 720:
                             raise ValueError('上下限必须在 (-720°, 720°) 内，并包含当前绝对角度')
-                        rig = replace(rig, angle_min_deg=low, angle_max_deg=high)
+                        candidate = replace(rig, angle_min_deg=low, angle_max_deg=high)
+                        candidate.save_limits(config_path)
+                        rig = candidate
                         bus.rig = rig
                         problem = bus.health(now)
                         events.put(('limits', (low, high)))
