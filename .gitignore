@@ -7,3 +7,5 @@ log/
 dist/
 .venv/
 /sol.ini
+
+/src/sol_bench/sol.ini

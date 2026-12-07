@@ -1,0 +1,98 @@
+{
+  "phase_definition": "HS候选确认为0%;参考轨迹按平均候选偏移离线平移，真实HS尚未验证",
+  "source_file": "C:\\Users\\Administrator\\Desktop\\Gait_Analysis_20261117\\analysis\\matrices_all_cycles\\all_cycle_models.mat",
+  "features": [
+    "filtered_encoder",
+    "filtered_imu1_roll_deg",
+    "filtered_imu1_pitch_deg",
+    "filtered_imu1_yaw_deg",
+    "filtered_imu1_acc_x_mps2",
+    "filtered_imu1_acc_y_mps2",
+    "filtered_imu1_acc_z_mps2",
+    "filtered_imu1_neg_gyro_x_deg_s",
+    "filtered_imu1_gyro_y_deg_s",
+    "filtered_imu1_gyro_z_deg_s",
+    "filtered_imu2_roll_deg",
+    "filtered_imu2_pitch_deg",
+    "filtered_imu2_yaw_deg",
+    "filtered_imu2_acc_x_mps2",
+    "filtered_imu2_acc_y_mps2",
+    "filtered_imu2_acc_z_mps2",
+    "filtered_imu2_gyro_x_deg_s",
+    "filtered_imu2_gyro_y_deg_s",
+    "filtered_imu2_gyro_z_deg_s"
+  ],
+  "weights": [
+    1,
+    0,
+    0,
+    0,
+    0,
+    0.2,
+    0,
+    1,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0.5,
+    0,
+    0
+  ],
+  "models": [
+    {
+      "terrain_id": 1,
+      "name": "flat",
+      "trained_cycles": 375,
+      "hs_offset_source": 0.46498931513742564,
+      "offset_concentration": 0.9876653700965613,
+      "offset_count": 373,
+      "model_file": "flat.model"
+    },
+    {
+      "terrain_id": 2,
+      "name": "uphill",
+      "trained_cycles": 198,
+      "hs_offset_source": 0.50580922457058741,
+      "offset_concentration": 0.9838519839440899,
+      "offset_count": 198,
+      "model_file": "uphill.model"
+    },
+    {
+      "terrain_id": 3,
+      "name": "downhill",
+      "trained_cycles": 227,
+      "hs_offset_source": 0.46743053682524677,
+      "offset_concentration": 0.9916877831015849,
+      "offset_count": 227,
+      "model_file": "downhill.model"
+    },
+    {
+      "terrain_id": 4,
+      "name": "stairs_up",
+      "trained_cycles": 64,
+      "hs_offset_source": 0.86281122693226431,
+      "offset_concentration": 0.6645117887320956,
+      "offset_count": 31,
+      "model_file": "stairs_up.model"
+    },
+    {
+      "terrain_id": 5,
+      "name": "stairs_down",
+      "trained_cycles": 61,
+      "hs_offset_source": 0.44218853618893639,
+      "offset_concentration": 0.98702333077287863,
+      "offset_count": 61,
+      "model_file": "stairs_down.model"
+    }
+  ],
+  "sample_hz": 100,
+  "period_limits_s": [
+    0.8,
+    2.5
+  ]
+}

@@ -1,0 +1,20 @@
+# Perception only; never an actuator enable command.
+std_msgs/Header header
+uint32 source_sequence
+uint32 source_timestamp_us
+float64 sample_time_s
+string model_id
+float64 phase_time
+float64 phase_state
+float64 phase_fused
+float64 phase_future
+float64 period_s
+float64 confidence
+float64 correction
+float64 time_to_next_hs_s
+bool hs_candidate
+# 该候选与上一锚点的间隔通过有效周期范围检查；首次锚点不标为accepted。
+bool hs_accepted
+bool ready
+bool valid
+string status

@@ -1,0 +1,67 @@
+{
+  "configuration": {
+    "configuration_id": "E23_SelectedChannels_G050",
+    "feature_weights": [
+      1,
+      0,
+      0,
+      0,
+      0,
+      0.2,
+      0,
+      1,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0.5,
+      0,
+      0
+    ],
+    "phase_gain": 0.5,
+    "backup_directory": "C:\\Users\\Administrator\\Desktop\\步态数据可视化_平地与上坡\\Config_Backup_Before_E23_20261112_044545",
+    "updated_scripts": [
+      "build_phase_compensation_matrix.m",
+      "predict_phase_time_compensated.m"
+    ]
+  },
+  "config": {
+    "sampleRate": 100,
+    "featureCutoffHz": 6,
+    "minSegmentSeconds": 5,
+    "periodLimits": [
+      0.8,
+      2
+    ],
+    "trainFraction": 0.6,
+    "splitGuardSeconds": 2,
+    "phaseBins": 200
+  },
+  "features": [
+    "encoder",
+    "imu1_roll_deg",
+    "imu1_pitch_deg",
+    "imu1_yaw_deg",
+    "imu1_acc_x_mps2",
+    "imu1_acc_y_mps2",
+    "imu1_acc_z_mps2",
+    "imu1_gyro_x_rps",
+    "imu1_gyro_y_rps",
+    "imu1_gyro_z_rps",
+    "imu2_roll_deg",
+    "imu2_pitch_deg",
+    "imu2_yaw_deg",
+    "imu2_acc_x_mps2",
+    "imu2_acc_y_mps2",
+    "imu2_acc_z_mps2",
+    "imu2_gyro_x_rps",
+    "imu2_gyro_y_rps",
+    "imu2_gyro_z_rps"
+  ],
+  "phase_definition": "编码器低点为0%，下一低点为100%",
+  "source_algorithm": "Breitman 2023 Arduino b957839431b9e8b2ea66c4dc8cccfc71985076c1"
+}

@@ -1,0 +1,19 @@
+std_msgs/Header header
+# Counter advances for every comparison message, including status reports.
+uint64 comparison_sequence
+uint32 source_sequence
+uint32 source_timestamp_us
+float64 sample_time_s
+float64 update_rate_hz
+string model_id
+string input_status
+bool hs_candidate
+bool hs_accepted
+bool hs_anchor
+float64 encoder
+float64 imu1_gyro_x_rad_s
+float64 imu1_neg_gyro_x_deg_s
+PhaseResult baseline
+PhaseResult single_imu
+PhaseResult dual_encoder
+PhaseResult dual_imu

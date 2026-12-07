@@ -1,0 +1,30 @@
+{
+  "configuration_id": "E23_SelectedChannels_G050",
+  "feature_weights": [
+    1,
+    0,
+    0,
+    0,
+    0,
+    0.2,
+    0,
+    1,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0.5,
+    0,
+    0
+  ],
+  "phase_gain": 0.5,
+  "backup_directory": "C:\\Users\\Administrator\\Desktop\\步态数据可视化_平地与上坡\\Config_Backup_Before_E23_20261112_044545",
+  "updated_scripts": [
+    "build_phase_compensation_matrix.m",
+    "predict_phase_time_compensated.m"
+  ]
+}

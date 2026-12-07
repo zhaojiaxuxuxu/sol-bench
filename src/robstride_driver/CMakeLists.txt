@@ -1,0 +1,31 @@
+cmake_minimum_required(VERSION 3.8)
+project(robstride_driver)
+
+if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_compile_options(-Wall -Wextra -Wpedantic)
+endif()
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+find_package(ament_cmake REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(ankle_interfaces REQUIRED)
+
+add_executable(robstride_driver_node
+  src/robstride_driver_node.cpp
+  ../robstride_ros_sample/src/motor_cfg.cpp
+)
+
+target_include_directories(robstride_driver_node PRIVATE
+  include
+  ../robstride_ros_sample/include
+)
+
+ament_target_dependencies(robstride_driver_node rclcpp ankle_interfaces)
+
+install(TARGETS robstride_driver_node
+  DESTINATION lib/${PROJECT_NAME}
+)
+
+ament_package()
