@@ -349,7 +349,7 @@ def main():
     root=tk.Tk()
     if rig is None:
         from .observer import observe
-        rig=observe(root,config_path)
+        rig=observe(root,config_path,start_debug=not args.observe)
         if rig is None:
             root.destroy()
             return

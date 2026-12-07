@@ -1,4 +1,5 @@
 """Read-only acquisition and setup before the control process starts."""
+from collections import deque
 import configparser
 import math
 import os
@@ -34,7 +35,7 @@ def angle_degrees(packet):
     return None
 
 
-def observe(root, path):
+def observe(root, path, start_debug=False):
     import rclpy
     from ankle_interfaces.msg import AnkleSensorState
     from rclpy.qos import QoSProfile, ReliabilityPolicy
@@ -60,6 +61,51 @@ def observe(root, path):
         ttk.Label(frame, text=label).grid(row=row, column=col, sticky='w', padx=4)
         ttk.Entry(frame, textvariable=var, width=14).grid(row=row, column=col+1, pady=3)
         values[key] = var
+
+    debug = ttk.Frame(root, padding=12)
+    ttk.Label(debug, text='未标定 · 角度与拉力原始值', font=('', 14)).pack(anchor='w')
+    ttk.Label(debug, textvariable=readings).pack(anchor='w')
+    chart = tk.Canvas(debug, width=640, height=300, background='white')
+    chart.pack(fill='both', expand=True)
+    history = deque(maxlen=200)
+    channels = (('angle', '电机角度 (°)'), (1, 'tension1 原始值'), (2, 'tension2 原始值'))
+
+    def show_debug():
+        frame.pack_forget()
+        root.title('SOL 电机调试 · 实时数据')
+        debug.pack(fill='both', expand=True)
+
+    def configure():
+        debug.pack_forget()
+        root.title('SOL · 实时观察与配置')
+        frame.pack(fill='both', expand=True)
+
+    ttk.Button(debug, text='现场配置与电机控制', command=configure).pack(anchor='w')
+
+    def draw_history(now):
+        width, height = chart.winfo_width(), chart.winfo_height()
+        chart.delete('all')
+        for i, (key, label) in enumerate(channels):
+            top, bottom = i * height / 3, (i + 1) * height / 3 - 5
+            series = [(stamp, row[key]) for stamp, row in history if key in row]
+            chart.create_text(4, top+2, text=label, anchor='nw')
+            if not series:
+                continue
+            low = min(v for _, v in series)
+            high = max(v for _, v in series)
+            chart.create_text(width-4, top+2, text=f'{low:.3f} ～ {high:.3f}', anchor='ne')
+            points = []
+            for stamp, row in history:
+                if key not in row:
+                    if len(points) >= 4:
+                        chart.create_line(*points, fill='#167874')
+                    points = []
+                    continue
+                fraction = (row[key]-low)/(high-low) if high > low else .5
+                points.extend((width * (1 + (stamp-now)/10),
+                               bottom - fraction * max(1, bottom-top-23)))
+            if len(points) >= 4:
+                chart.create_line(*points, fill='#167874')
 
     samples = {}
     counters = {}
@@ -93,6 +139,7 @@ def observe(root, path):
                 sock.close()
             sock, selection, retry = None, selected, 0.
             samples.pop('angle', None)
+            history.clear()
         if sock is None and now >= retry:
             retry = now + 1
             try:
@@ -137,6 +184,10 @@ def observe(root, path):
             return f'{value:.3f}' if now-stamp < .5 and math.isfinite(value) else fallback
         readings.set(f"电机绝对角度 (°)   {show('angle', can_status)}\n"
                      f"tension1 原始值   {show(1, '等待更新')}     tension2 原始值   {show(2, '等待更新')}")
+        history.append((now, {k: v for k, (stamp, v) in samples.items()
+                              if now-stamp < .5 and math.isfinite(v)}))
+        if debug.winfo_ismapped():
+            draw_history(now)
         timer = root.after(50, tick)
 
     def save():
@@ -163,6 +214,9 @@ def observe(root, path):
 
     ttk.Button(frame, text='保存配置并进入调试', command=save).grid(row=8, columnspan=4, pady=8)
     ttk.Label(frame, textvariable=status).grid(row=9, columnspan=4)
+    ttk.Button(frame, text='直接进入实时调试（无需标定）', command=show_debug).grid(row=10, columnspan=4)
+    if start_debug:
+        show_debug()
     root.protocol('WM_DELETE_WINDOW', root.quit)
     try:
         tick()
@@ -175,4 +229,5 @@ def observe(root, path):
         node.destroy_node()
         rclpy.shutdown()
         frame.destroy()
+        debug.destroy()
     return accepted
