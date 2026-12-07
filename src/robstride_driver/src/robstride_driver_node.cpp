@@ -11,6 +11,7 @@
 #include <thread>
 
 #include <rclcpp/rclcpp.hpp>
+#include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <ankle_interfaces/msg/motor_command.hpp>
 #include <ankle_interfaces/msg/motor_state.hpp>
 #include <motor_ros2/motor_cfg.h>
@@ -52,10 +53,20 @@ public:
     declare_parameter<double>("max_current", 5.0);
     declare_parameter<double>("command_timeout_ms", 60.0);
     const bool enable_on_start = declare_parameter<bool>("enable_on_start", false);
+    const int bench_channel = declare_parameter<int>("bench_channel", 0);
+    if (bench_channel < 0 || bench_channel > 2 || (bench_channel && enable_on_start)) {
+      throw std::runtime_error("bench_channel must be 0, 1 or 2; bench starts disabled");
+    }
+    bench_mode_ = bench_channel != 0;
 
-    validate_motor_ids();
+    if (!bench_mode_) {
+      validate_motor_ids();
+    } else if (motor_ids_[bench_channel - 1] == 0) {
+      throw std::runtime_error("selected bench motor ID must be nonzero");
+    }
 
     for (std::size_t i = 0; i < kMotorCount; ++i) {
+      if (bench_channel && static_cast<int>(i + 1) != bench_channel) continue;
       motors_[i] = std::make_unique<RobStrideMotor>(
         can_interface, master_id, motor_ids_[i], actuator_types_[i]);
       runtime_[i].requested_enable.store(enable_on_start);
@@ -85,16 +96,22 @@ public:
     state_pubs_[2] = create_publisher<ankle_interfaces::msg::MotorState>(
       "/ankle/motor_3/state", 10);
 
-    configure_motor(0, Speed_control_mode, enable_on_start);
-    configure_motor(1, Speed_control_mode, enable_on_start);
-    configure_motor(2, Elect_control_mode, enable_on_start);
+    for (std::size_t i = 0; i < kMotorCount; ++i) {
+      if (motors_[i]) configure_motor(i, i < 2 ? Speed_control_mode : Elect_control_mode, enable_on_start);
+    }
 
+    for (std::size_t i = 0; i < kMotorCount; ++i) {
+      rcl_interfaces::msg::ParameterDescriptor descriptor;
+      descriptor.read_only = true;
+      declare_parameter<bool>("motor_" + std::to_string(i + 1) + "_configured",
+                              configured_[i], descriptor, true);
+    }
     running_.store(true);
     worker_thread_ = std::thread(&RobstrideDriverNode::control_loop, this);
 
     RCLCPP_INFO(
       get_logger(),
-      "Three-motor driver ready: ID %u velocity, ID %u velocity, ID %u current",
+      "Driver started; see configuration result for each motor: ID %u velocity, ID %u velocity, ID %u current",
       motor_ids_[0], motor_ids_[1], motor_ids_[2]);
   }
 
@@ -147,11 +164,15 @@ private:
       motors_[index]->Get_RobStrite_Motor_parameter(0x7005);
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
 
+      if (motors_[index]->drw.run_mode.data != control_mode) {
+        throw std::runtime_error("motor did not confirm requested run mode (0x7005)");
+      }
       if (enable_on_start) {
         motors_[index]->enable_motor();
         runtime_[index].actual_enabled.store(true);
       }
 
+      configured_[index] = true;
       RCLCPP_INFO(
         get_logger(), "Motor ID %u configured in %s mode",
         motor_ids_[index], control_mode == Speed_control_mode ? "velocity" : "current");
@@ -168,6 +189,7 @@ private:
     std::size_t index,
     const ankle_interfaces::msg::MotorCommand::SharedPtr msg)
   {
+    if (!configured_[index]) return;
     const uint8_t expected_mode = index < 2
       ? ankle_interfaces::msg::MotorCommand::MODE_VELOCITY
       : ankle_interfaces::msg::MotorCommand::MODE_CURRENT;
@@ -185,6 +207,11 @@ private:
     const double requested_value = index < 2
       ? static_cast<double>(msg->velocity)
       : static_cast<double>(msg->current);
+    if (!std::isfinite(requested_value)) {
+      runtime_[index].target.store(0.0);
+      runtime_[index].requested_enable.store(false);
+      return;
+    }
 
     runtime_[index].target.store(std::clamp(requested_value, -limit, limit));
     runtime_[index].requested_enable.store(msg->enable);
@@ -193,7 +220,7 @@ private:
 
   void update_enable_state(std::size_t index)
   {
-    const bool requested = runtime_[index].requested_enable.load();
+    const bool requested = !retry_disable_[index] && runtime_[index].requested_enable.load();
     const bool actual = runtime_[index].actual_enabled.load();
     if (requested == actual) {
       return;
@@ -207,10 +234,15 @@ private:
         send_zero_command(index);
         motors_[index]->Disenable_Motor(0);
         runtime_[index].actual_enabled.store(false);
+        retry_disable_[index] = false;
       }
     } catch (const std::exception & e) {
       runtime_[index].requested_enable.store(false);
-      runtime_[index].actual_enabled.store(false);
+      runtime_[index].target.store(0.0);
+      // An acknowledgement can be lost even after the motor accepted an enable.
+      // Treat its state as unknown and retry the disable on the next tick.
+      runtime_[index].actual_enabled.store(true);
+      retry_disable_[index] = true;
       RCLCPP_ERROR(
         get_logger(), "Motor ID %u enable-state change failed: %s",
         motor_ids_[index], e.what());
@@ -229,7 +261,7 @@ private:
   void send_control_command(std::size_t index, bool command_fresh)
   {
     const bool enabled = runtime_[index].actual_enabled.load();
-    const float target = enabled && command_fresh
+    const float target = enabled && command_fresh && !retry_disable_[index] && runtime_[index].requested_enable.load()
       ? static_cast<float>(runtime_[index].target.load())
       : 0.0f;
 
@@ -252,11 +284,16 @@ private:
       const double timeout_ms = get_parameter("command_timeout_ms").as_double();
 
       for (std::size_t i = 0; i < kMotorCount; ++i) {
+        if (!configured_[i]) continue;
         const int64_t last_command_ns = runtime_[i].last_command_time_ns.load();
         const bool command_fresh = last_command_ns != 0 &&
           ((now_ns - last_command_ns) / 1000000.0) <= timeout_ms;
 
         try {
+          if (retry_disable_[i]) runtime_[i].requested_enable.store(false);
+          if (bench_mode_ && !command_fresh && runtime_[i].actual_enabled.load()) {
+            runtime_[i].requested_enable.store(false);
+          }
           update_enable_state(i);
           send_control_command(i, command_fresh);
           motors_[i]->drain_status_frames(4);
@@ -292,6 +329,9 @@ private:
   }
 
   std::array<uint8_t, kMotorCount> motor_ids_{};
+  std::array<bool, kMotorCount> configured_{};
+  std::array<bool, kMotorCount> retry_disable_{};
+  bool bench_mode_{false};
   std::array<int, kMotorCount> actuator_types_{};
   std::array<std::unique_ptr<RobStrideMotor>, kMotorCount> motors_{};
   std::array<MotorRuntime, kMotorCount> runtime_{};

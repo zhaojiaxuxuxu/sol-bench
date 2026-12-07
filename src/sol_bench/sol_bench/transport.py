@@ -44,7 +44,7 @@ class Transport:
     def sensor_cb(self,m):
         count=getattr(m,'force'+self.rig.sensor[-1]+'_parse_count')
         self.raw=float(getattr(m,self.rig.sensor))
-        self.force=(self.raw-self.rig.zero_raw)*self.rig.newton_per_raw
+        self.force=self.convert_force(self.raw)
         if self.force_count is not None and count!=self.force_count:
             self.ft=time.monotonic()
         self.force_count=count
@@ -53,6 +53,9 @@ class Transport:
     def state_cb(self,m):
         self.enabled=m.enabled
         self.st=time.monotonic()
+
+    def convert_force(self, raw):
+        return (raw-self.rig.zero_raw)*self.rig.newton_per_raw
 
     def poll(self):
         for _ in range(5):
@@ -72,11 +75,14 @@ class Transport:
             self.query=None
             self.param_time=now
             r=self.rig
-            self.config_ok=(len(val)==6 and val[0].string_value==r.can_interface and
+            self.config_ok=(len(val)==len(self.names) and val[0].string_value==r.can_interface and
                  val[1].integer_value==r.master_id and val[2].integer_value==r.motor_id and
                  val[3].integer_value==2 and val[4].double_value>=r.max_velocity_rad_s and
                  20<=val[5].double_value<=100)
             self.config_error='驱动参数与配置不符（通道、型号、限速或超时）'
+            if len(self.names) == 7 and (len(val) < 7 or not val[6].bool_value):
+                self.config_ok = False
+                self.config_error = '电机驱动未确认配置成功，请查看驱动终端并核对版本'
         for _ in range(128):
             try: data=self.can.recv(16)
             except BlockingIOError: break

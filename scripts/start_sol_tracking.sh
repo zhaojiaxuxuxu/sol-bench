@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Start the STM32 bridge, one velocity channel and the operator window.
+set -eo pipefail
+cd "$(dirname -- "$0")/.."
+source /opt/ros/humble/setup.bash
+if [[ ! -f install/setup.bash ]]; then
+    echo "请先编译：colcon build --symlink-install --packages-up-to stm32_driver robstride_driver sol_bench" >&2
+    exit 1
+fi
+source install/setup.bash
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/sol-tracking-$UID.lock"
+flock -n 9 || { echo '本机已有一个跟踪启动程序在运行。' >&2; exit 1; }
+config="${SOL_CONFIG:-$HOME/.config/sol_bench/sol.ini}"
+hardware=$(python3 - "$config" <<'PY'
+import sys
+from sol_bench.tracking_model import Settings
+cfg = Settings.load(sys.argv[1])
+print(cfg.can_interface, cfg.channel, cfg.motor_id, cfg.master_id, sep='\n')
+PY
+)
+mapfile -t hw <<< "$hardware"
+iface=${hw[0]}
+channel=${hw[1]}
+motor_id=${hw[2]}
+master_id=${hw[3]}
+port="${SOL_PORT:-/dev/ttyACM0}"
+for name in stm32_driver/stm_bridge_cpp robstride_driver/robstride_driver_node sol_bench/sol_bench; do
+    pkg=${name%/*}
+    binary="$(ros2 pkg prefix "$pkg")/lib/$name"
+    [[ -x "$binary" ]] || { echo "找不到程序：$binary" >&2; exit 1; }
+    case $pkg in
+        stm32_driver) bridge="$binary";;
+        robstride_driver) driver="$binary";;
+        sol_bench) gui="$binary";;
+    esac
+done
+nodes=$(ros2 node list)
+if grep -Eq '^/(robstride_driver_node|sol_bench_control|sol_bench_observer)$' <<< "$nodes"; then
+    echo '请在旧上位机和电机驱动终端按 Ctrl+C，退出后再启动。' >&2
+    exit 1
+fi
+if ! grep -qx '/stm32_bridge_node' <<< "$nodes"; then
+    [[ -r "$port" && -w "$port" ]] || { echo "请检查 STM32 USB 连接和当前用户对 $port 的读写权限。" >&2; exit 1; }
+fi
+link=$(ip -details link show dev "$iface")
+if grep -Eq '<([^>]*,)?UP(,[^>]*)?>' <<< "$link"; then
+    grep -Eq 'bitrate 1000000([[:space:]]|$)' <<< "$link" || { echo "$iface 已启用，请核对当前波特率。台架使用 1 Mbit/s。" >&2; exit 1; }
+else
+    sudo ip link set dev "$iface" type can bitrate 1000000
+    sudo ip link set dev "$iface" up
+fi
+logs=$(mktemp -d "${TMPDIR:-/tmp}/sol-tracking.XXXXXX")
+echo "本次驱动日志：$logs"
+children=()
+cleanup() {
+    if (( ${#children[@]} )); then
+        kill -TERM "${children[@]}" 2>/dev/null || true
+        wait "${children[@]}" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if ! grep -qx '/stm32_bridge_node' <<< "$nodes"; then
+    "$bridge" --ros-args -p "port:=$port" >"$logs/stm32.log" 2>&1 &
+    children+=("$!")
+fi
+"$driver" --ros-args -p "can_interface:=$iface" -p "master_id:=$master_id" \
+    -p "bench_channel:=$channel" -p "motor_${channel}_id:=$motor_id" \
+    -p enable_on_start:=false -p control_rate_hz:=100.0 >"$logs/motor.log" 2>&1 &
+children+=("$!")
+"$gui" --config "$config" "$@"

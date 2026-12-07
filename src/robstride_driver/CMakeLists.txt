@@ -10,6 +10,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rcl_interfaces REQUIRED)
 find_package(ankle_interfaces REQUIRED)
 
 add_executable(robstride_driver_node
@@ -22,7 +23,7 @@ target_include_directories(robstride_driver_node PRIVATE
   ../robstride_ros_sample/include
 )
 
-ament_target_dependencies(robstride_driver_node rclcpp ankle_interfaces)
+ament_target_dependencies(robstride_driver_node rclcpp rcl_interfaces ankle_interfaces)
 
 install(TARGETS robstride_driver_node
   DESTINATION lib/${PROJECT_NAME}

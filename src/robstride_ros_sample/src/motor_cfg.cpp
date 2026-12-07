@@ -25,9 +25,9 @@ void RobStrideMotor::init_socket() {
 
   struct can_filter rfilter[1];
   rfilter[0].can_id =
-      (motor_id << 8) | CAN_EFF_FLAG; // Bit8~Bit15 ???ID????????
+      (motor_id << 8) | master_id | CAN_EFF_FLAG;
   rfilter[0].can_mask =
-      (0xFF << 8) | CAN_EFF_FLAG; // ??? Bit8~Bit15 + ?????
+      0xFFFF | CAN_EFF_FLAG | CAN_RTR_FLAG | CAN_ERR_FLAG;
 
   if (setsockopt(socket_fd, SOL_CAN_RAW, CAN_RAW_FILTER, &rfilter,
                  sizeof(rfilter)) < 0) {
@@ -133,6 +133,8 @@ void RobStrideMotor::receive_status_frame() {
           break;
         }
     }
+  } else if (communication_type == 0x15) {
+    throw std::runtime_error("motor diagnostic frame 0x15; inspect fault payload before enabling");
   } else {
     throw std::runtime_error("Invalid communication type");
   }
@@ -154,10 +156,9 @@ bool RobStrideMotor::receive_status_frame_nonblocking() {
   uint32_t can_id = frame.can_id & CAN_EFF_MASK;
   uint8_t communication_type = (can_id >> 24) & 0x1F;
   uint16_t extra_data = (can_id >> 8) & 0xFFFF;
-  error_code = uint8_t((can_id >> 16) & 0x3F);
-  pattern = uint8_t((can_id >> 22) & 0x03);
-
   if (communication_type == Communication_Type_MotorRequest) {
+    error_code = uint8_t((can_id >> 16) & 0x3F);
+    pattern = uint8_t((can_id >> 22) & 0x03);
     uint16_t position_u16 = (frame.data[0] << 8) | frame.data[1];
     uint16_t velocity_u16 = (frame.data[2] << 8) | frame.data[3];
     uint16_t torque_i16 = (frame.data[4] << 8) | frame.data[5];
@@ -270,7 +271,7 @@ std::tuple<float, float, float, float> RobStrideMotor::enable_motor() {
 
   int n = write(socket_fd, &frame, sizeof(frame));
   if (n != sizeof(frame)) {
-    perror("enable_motor failed");
+    throw std::runtime_error("CAN motor enable write failed");
   } else {
     std::cout << "[?] Motor enable command sent." << std::endl;
   }
@@ -443,11 +444,25 @@ void RobStrideMotor::Get_RobStrite_Motor_parameter(uint16_t Index) {
   frame.data[7] = 0x00;
   int n = write(socket_fd, &frame, sizeof(frame));
 
-  if (n != sizeof(frame)) {
-    perror("get_motor_parameter failed");
+  if (n != sizeof(frame)) throw std::runtime_error("CAN parameter request failed");
+  if (Index != 0x7005) {
+    receive_status_frame();
+    return;
   }
-  std::cout << "excute Get_motor_params" << std::endl;
-  receive_status_frame();
+  const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(40);
+  while (std::chrono::steady_clock::now() < end) {
+    auto response = receive(0.01);
+    if (!response) continue;
+    auto &[type, extra, host, payload] = *response;
+    if (host != master_id || (extra & 0xff) != motor_id || payload.size() != 8) continue;
+    if (type == 0x15) throw std::runtime_error("motor diagnostic frame 0x15 during run mode query");
+    if (type == 0x11 && payload[0] == 0x05 && payload[1] == 0x70 && (extra >> 8) == 0) {
+      params.index = Index;
+      params.data = drw.run_mode.data = payload[4];
+      return;
+    }
+  }
+  throw std::runtime_error("timeout reading motor run mode (0x7005)");
 }
 
 // ?????PP?
@@ -531,7 +546,7 @@ void RobStrideMotor::Disenable_Motor(uint8_t clear_error) {
   int n = write(socket_fd, &frame, sizeof(frame));
 
   if (n != sizeof(frame)) {
-    perror("disable_motor failed");
+    throw std::runtime_error("CAN motor disable write failed");
   } else {
     std::cout << "[?] Motor disable command sent." << std::endl;
   }
