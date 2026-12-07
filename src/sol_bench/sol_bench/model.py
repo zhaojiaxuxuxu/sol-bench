@@ -26,8 +26,12 @@ class Rig:
         with open(path, encoding='utf-8-sig') as f:
             ini.read_file(f)
         data = ini['sol']
+        empty_limits = all(not data.get(key, '').strip() for key in ('angle_min_deg', 'angle_max_deg'))
         values={}
         for field in fields(cls):
+            if empty_limits and field.name in ('angle_min_deg', 'angle_max_deg'):
+                values[field.name] = 0.0
+                continue
             try: values[field.name]=field.type(data[field.name].strip())
             except (KeyError,ValueError) as exc: raise ValueError(f'请在配置中填写 {field.name}') from exc
         rig=cls(**values)
@@ -36,7 +40,7 @@ class Rig:
         if (rig.channel not in (1,2) or rig.sensor not in ('tension1','tension2')
                 or rig.wind_sign not in (-1,0,1) or not 1<=rig.motor_id<=255
                 or not 0<=rig.master_id<=255 or rig.motor_id==rig.master_id or not rig.can_interface
-                or not -720<rig.angle_min_deg<rig.angle_max_deg<720
+                or (not empty_limits and not -720<rig.angle_min_deg<rig.angle_max_deg<720)
                 or rig.max_force_n<=0 or not 0<rig.max_velocity_rad_s<=5
                 or not 0<rig.baseline_tolerance_n<rig.max_force_n
                 or rig.newton_per_raw==0 or not 0<rig.feedback_timeout_ms<=500):

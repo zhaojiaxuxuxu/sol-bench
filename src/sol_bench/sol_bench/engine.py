@@ -1,4 +1,5 @@
 """Dedicated control process. UI and plotting do not schedule motor writes."""
+from dataclasses import replace
 import math
 import time
 from pathlib import Path
@@ -73,7 +74,17 @@ def run(rig, root, commands, updates, events, stop, quit_event, heartbeat):
                 except Empty: break
                 if pressed or closing or state=='停止中' or now-when>.4: continue
                 try:
-                    if action=='params':
+                    if action=='limits':
+                        if state!='观察' or bus.enabled or bus.pattern!=0 or max(now-bus.ct,now-bus.st)>rig.feedback_timeout_ms/1000:
+                            raise ValueError('请在反馈正常、电机失能时应用位置范围')
+                        low, high = args
+                        if not -720 < low < math.degrees(bus.angle) < high < 720:
+                            raise ValueError('上下限必须在 (-720°, 720°) 内，并包含当前绝对角度')
+                        rig = replace(rig, angle_min_deg=low, angle_max_deg=high)
+                        bus.rig = rig
+                        problem = bus.health(now)
+                        events.put(('limits', (low, high)))
+                    elif action=='params':
                         if state!='观察' and state!='已就绪': raise ValueError('请在两次试验之间应用参数')
                         validate(args,rig)
                         record_applied(Path(root),rig,args,base)
@@ -151,7 +162,7 @@ def run(rig, root, commands, updates, events, stop, quit_event, heartbeat):
                     armed_at=now
             if now-last_ui>=.04:
                 sample=(state,problem or reason,base,bus.force,bus.angle,bus.velocity,bus.enabled,
-                        bus.pattern,bus.error,trial_id,live,
+                        bus.pattern,bus.error,trial_id,live,bus.ct,
                         max(now-bus.ft,now-bus.ct)<=rig.feedback_timeout_ms*.001)
                 try: updates.put_nowait(sample)
                 except Full: pass

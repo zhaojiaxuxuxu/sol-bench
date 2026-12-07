@@ -3,6 +3,7 @@ import configparser
 import math
 import multiprocessing as mp
 from pathlib import Path
+from dataclasses import replace
 from collections import deque
 from queue import Empty
 import time
@@ -65,7 +66,23 @@ class Window:
             ttk.Button(jog,text=name,command=lambda a=act:self.action(a)).pack(side='left',expand=True,fill='x')
         self.readout=ttk.Label(left,text='等待传感器',justify='left');self.readout.pack(anchor='w',pady=6)
         ttk.Button(left,text='记录预紧力和相对零位',command=lambda:self.action('baseline')).pack(fill='x')
-        ttk.Label(left,text=f'速度通道 {rig.channel}   CAN ID {rig.motor_id}\n{rig.can_interface}   {rig.sensor}\n行程 {rig.angle_min_deg:g} 至 {rig.angle_max_deg:g}°\n拉力保护 {rig.max_force_n:g} N\n速度限幅 {rig.max_velocity_rad_s:g} rad/s',justify='left').pack(anchor='w',pady=10)
+        self.limit_inputs = []
+        for label, value in [('位置下限 (°)', rig.angle_min_deg), ('位置上限 (°)', rig.angle_max_deg)]:
+            row = ttk.Frame(left)
+            row.pack(fill='x')
+            ttk.Label(row, text=label).pack(side='left')
+            entry = ttk.Entry(row, width=10)
+            entry.pack(side='right')
+            if rig.angle_min_deg < rig.angle_max_deg:
+                entry.insert(0, str(value))
+            self.limit_inputs.append(entry)
+        ttk.Button(left, text='应用位置范围（本次）', command=lambda: self.action('limits')).pack(fill='x')
+        self.limit_label = ttk.Label(left, text=self.limit_text())
+        self.limit_label.pack(anchor='w')
+        self.angle_label = ttk.Label(left, text='电机绝对角度：等待 CAN 反馈')
+        self.angle_label.pack(anchor='w')
+        self.angle_stamp = -math.inf
+        ttk.Label(left,text=f'速度通道 {rig.channel}   CAN ID {rig.motor_id}\n{rig.can_interface}   {rig.sensor}\n拉力保护 {rig.max_force_n:g} N\n速度限幅 {rig.max_velocity_rad_s:g} rad/s',justify='left').pack(anchor='w',pady=10)
         mid=ttk.LabelFrame(body,text='跟踪曲线',padding=3);mid.grid(row=0,column=1,sticky='nsew',padx=6)
         tools=ttk.Frame(mid);tools.pack(fill='x')
         self.legend=ttk.Label(tools,text='本次实测 ━   目标 / 指令 ┄');self.legend.pack(side='left',padx=6)
@@ -107,6 +124,11 @@ class Window:
         root.protocol('WM_DELETE_WINDOW',self.close)
         root.after(20,self.tick)
 
+    def limit_text(self):
+        if self.rig.angle_min_deg == self.rig.angle_max_deg:
+            return '未设置位置范围，禁止使能'
+        return f'生效范围：{self.rig.angle_min_deg:g} 至 {self.rig.angle_max_deg:g}°'
+
     def field(self,parent,item):
         key,label,_=item
         row=ttk.Frame(parent);row.pack(fill='x',pady=2)
@@ -138,6 +160,12 @@ class Window:
             self.status.set('先在左侧选择相应试验模式')
             return
         args=None
+        if a=='limits':
+            try:
+                args = tuple(float(entry.get()) for entry in self.limit_inputs)
+            except ValueError:
+                self.status.set('请输入数字形式的绝对角度上下限')
+                return
         if a=='params':
             try:
                 args={k:float(v.get()) for k,v in self.variables.items()}
@@ -248,6 +276,10 @@ class Window:
                         try:self.points=read_curve(self.folder/data)
                         except (OSError,ValueError) as e:self.status.set('读取曲线失败：'+str(e))
                         self.redraw=True
+                elif typ=='limits':
+                    self.rig = replace(self.rig, angle_min_deg=data[0], angle_max_deg=data[1])
+                    self.limit_label.config(text=self.limit_text())
+                    self.status.set('本次位置范围已生效')
                 elif typ=='applied':
                     self.params=data
                     try:self.applied=all(float(self.variables[k].get())==v for k,v in data.items())
@@ -259,21 +291,24 @@ class Window:
         except Empty:pass
         try:
             while True:
-                state,why,base,f,a,v,enabled,pattern,err,trial_id,live,fresh=self.updates.get_nowait()
+                state,why,base,f,a,v,enabled,pattern,err,trial_id,live,self.angle_stamp,fresh=self.updates.get_nowait()
                 self.state=state
                 if self.base!=base:self.base=base;self.redraw=True
                 self.group.configure(state='disabled' if state in ('运行中','使能中','停止中') else 'readonly')
                 self.badge.config(text=f'{state}  ·  驱动使能 {int(enabled)}  ·  CAN 状态 {pattern}  ·  故障 {err}  {why}')
+                self.angle_label.config(text=f'电机绝对角度：{fmt(math.degrees(a))}°')
                 delta=math.degrees(a-base[1]) if base else None
                 if fresh and all(math.isfinite(x) for x in (f,a,v)):
                     self.observed.append((time.monotonic(),None,f,None,v,delta))
                     if self.observe.get(): self.redraw=True
                 elif self.observed:
                     self.observed.clear();self.redraw=True
-                self.readout.config(text=f'实测拉力   {fmt(f)} N\n预紧力 F₀   {fmt(base[0] if base else None)} N\n卷筒角度   {fmt(math.degrees(a))}°\n相对角度   {fmt(delta)}°\n速度   {fmt(v)} rad/s')
+                self.readout.config(text=f'实测拉力   {fmt(f)} N\n预紧力 F₀   {fmt(base[0] if base else None)} N\n相对角度   {fmt(delta)}°\n速度   {fmt(v)} rad/s')
                 if live and trial_id==self.current_id and (not self.points or self.points[-1][0]<live[0]):
                     self.points.append(live);self.redraw=True
         except Empty:pass
+        if time.monotonic() - self.angle_stamp > self.rig.feedback_timeout_ms / 1000 or self.ended:
+            self.angle_label.config(text='电机绝对角度：等待新鲜 CAN 反馈')
         if self.redraw:
             shown=self.points
             if self.observe.get() and self.state!='运行中' and self.observed:
