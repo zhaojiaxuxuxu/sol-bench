@@ -14,6 +14,26 @@ from tkinter import ttk
 from .model import Rig
 
 
+CAN_FRAME = struct.Struct('=IB3x8s')
+MECH_POS = bytes.fromhex('19 70 00 00 00 00 00 00')
+
+
+def angle_degrees(packet):
+    if len(packet) != CAN_FRAME.size:
+        return None
+    ident, size, data = CAN_FRAME.unpack(packet)
+    if size != 8:
+        return None
+    kind = (ident >> 24) & 0x1f
+    if kind == 0x11 and data[:2] == MECH_POS[:2]:
+        radians = struct.unpack_from('<f', data, 4)[0]
+        return math.degrees(radians) if math.isfinite(radians) else None
+    if kind == 2:
+        position = struct.unpack_from('>H', data)[0]
+        return (position / 32767. - 1) * 720.
+    return None
+
+
 def observe(root, path):
     import rclpy
     from ankle_interfaces.msg import AnkleSensorState
@@ -57,11 +77,14 @@ def observe(root, path):
     sock = None
     selection = None
     retry = 0.
+    next_query = 0.
+    query = None
+    timer = None
     can_status = ''
     accepted = None
 
     def tick():
-        nonlocal sock, selection, retry, can_status
+        nonlocal sock, selection, retry, can_status, next_query, query, timer
         rclpy.spin_once(node, timeout_sec=0.)
         now = time.monotonic()
         selected = tuple(values[k].get().strip() for k in ('can_interface','motor_id','master_id'))
@@ -78,11 +101,15 @@ def observe(root, path):
                 if not interface or not 1 <= motor <= 255 or not 0 <= master <= 255:
                     raise ValueError
                 sock = socket.socket(socket.PF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
-                sock.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER,
-                                struct.pack('=II', 0x82000000 | motor << 8 | master, 0xFF00FFFF))
+                address = motor << 8 | master
+                filters = (struct.pack('=II', 0x82000000 | address, 0xff00ffff)
+                           + struct.pack('=II', 0x91000000 | address, 0xffffffff))
+                sock.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER, filters)
                 sock.setblocking(False)
                 sock.bind((interface,))
-                can_status = '等待 CAN 回帧'
+                query = CAN_FRAME.pack(0x91000000 | master << 8 | motor, 8, MECH_POS)
+                next_query = now
+                can_status = '等待电机位置回复'
             except (OSError, ValueError) as exc:
                 if sock:
                     sock.close()
@@ -90,11 +117,13 @@ def observe(root, path):
                 can_status = str(exc) or '请填写 CAN 接口和 ID'
         if sock:
             try:
+                if now >= next_query:
+                    next_query = now + .2
+                    sock.send(query)
                 for _ in range(256):
-                    packet = sock.recv(16)
-                    if len(packet)==16 and packet[4]==8:
-                        pos = struct.unpack_from('>H', packet, 8)[0]
-                        samples['angle'] = (now, (pos / 32767. - 1) * 720.)
+                    angle = angle_degrees(sock.recv(CAN_FRAME.size))
+                    if angle is not None:
+                        samples['angle'] = (now, angle)
                 samples.pop('angle', None)
             except BlockingIOError:
                 pass
@@ -108,7 +137,7 @@ def observe(root, path):
             return f'{value:.3f}' if now-stamp < .5 and math.isfinite(value) else fallback
         readings.set(f"电机绝对角度 (°)   {show('angle', can_status)}\n"
                      f"tension1 原始值   {show(1, '等待更新')}     tension2 原始值   {show(2, '等待更新')}")
-        root.after(50, tick)
+        timer = root.after(50, tick)
 
     def save():
         nonlocal accepted
@@ -139,6 +168,8 @@ def observe(root, path):
         tick()
         root.mainloop()
     finally:
+        if timer is not None:
+            root.after_cancel(timer)
         if sock:
             sock.close()
         node.destroy_node()
