@@ -335,14 +335,24 @@ class Window:
 def main():
     parser=argparse.ArgumentParser(description='SOL 实机调试站')
     parser.add_argument('--config',required=True,help='现场台架配置 INI 文件')
+    parser.add_argument('--observe', action='store_true', help='打开只读观察与配置窗口')
     args=parser.parse_args()
     try:
         config_path=Path(args.config).expanduser().resolve()
-        rig=Rig.read(config_path)
+        try:
+            rig=None if args.observe else Rig.read(config_path)
+        except (FileNotFoundError, ValueError, KeyError):
+            rig=None
         folder=desktop()/'SOL电机调试记录'
         folder.mkdir(parents=True,exist_ok=True)
     except (ValueError,OSError,KeyError,configparser.Error) as e: parser.error(str(e))
     root=tk.Tk()
+    if rig is None:
+        from .observer import observe
+        rig=observe(root,config_path)
+        if rig is None:
+            root.destroy()
+            return
     Window(root,rig,folder,config_path)
     root.mainloop()
 
