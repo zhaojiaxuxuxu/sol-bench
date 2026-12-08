@@ -25,16 +25,16 @@ target_include_directories(robstride_driver_node PRIVATE
 
 ament_target_dependencies(robstride_driver_node rclcpp rcl_interfaces ankle_interfaces)
 
-add_executable(sol_tracking_1khz src/sol_tracking.cpp)
-ament_target_dependencies(sol_tracking_1khz rclcpp ankle_interfaces)
+add_executable(sol_tracking_native src/sol_tracking.cpp)
+ament_target_dependencies(sol_tracking_native rclcpp ankle_interfaces)
 if(BUILD_TESTING)
   enable_testing()
   add_executable(sol_tracking_test test/sol_tracking_test.cpp)
   target_compile_options(sol_tracking_test PRIVATE -UNDEBUG)
-  add_test(NAME sol_tracking_core COMMAND sol_tracking_test)
+  add_test(NAME sol_tracking_core COMMAND sol_tracking_test "${CMAKE_CURRENT_BINARY_DIR}/tracking-test-output")
 endif()
 
-install(TARGETS robstride_driver_node sol_tracking_1khz
+install(TARGETS robstride_driver_node sol_tracking_native
   DESTINATION lib/${PROJECT_NAME}
 )
 

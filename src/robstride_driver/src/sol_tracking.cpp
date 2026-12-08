@@ -91,7 +91,12 @@ static int execute(int permit_fd, const fs::path& dir, const std::string& iface)
         >> p.target >> p.duration >> p.kp >> p.ki >> p.kd >> p.ff))
     throw std::runtime_error("试验参数不完整");
   p.validate();
-  std::vector<sol::Sample> rows(static_cast<size_t>(std::ceil(p.duration*1000))+8);
+  constexpr auto period = 5ms;
+  std::vector<sol::Sample> rows(static_cast<size_t>(std::ceil(p.duration*200))+8);
+  std::vector<sol::ForcePacket> packets;
+  packets.reserve(static_cast<size_t>(std::ceil(p.duration*1100))+2048);
+  std::atomic<double> record_start{INFINITY}, record_stop{INFINITY};
+  std::atomic<bool> record_full{false};
   size_t count = 0;
   auto node = std::make_shared<rclcpp::Node>("sol_native_tracking");
   auto base = "/ankle/motor_"+std::to_string(p.channel);
@@ -103,14 +108,20 @@ static int execute(int permit_fd, const fs::path& dir, const std::string& iface)
     return lag >= 0 && lag <= p.age ? seconds()-lag : -INFINITY;
   };
   auto qos = rclcpp::SensorDataQoS().keep_last(1);
-  auto sensor = node->create_subscription<Force>("/ankle/sensor_state",qos,[&](Force::ConstSharedPtr msg){
+  auto sensor = node->create_subscription<Force>("/ankle/sensor_state",
+      rclcpp::SensorDataQoS().keep_last(128),[&](Force::ConstSharedPtr msg){
     double received = stamp(msg->header.stamp);
     std::lock_guard<std::mutex> lock(mutex);
     auto counter = p.sensor==1 ? msg->force1_parse_count : msg->force2_parse_count;
-    if (feedback.seen && counter != feedback.count) feedback.force_at = received;
+    const bool updated = feedback.seen && counter != feedback.count;
+    if (updated) feedback.force_at = received;
     feedback.raw = p.sensor==1 ? msg->tension1 : msg->tension2;
     feedback.count = counter;
     feedback.seen = true;
+    if (std::isfinite(received) && received>=record_start.load() && received<=record_stop.load()) {
+      if (packets.size()==packets.capacity()) record_full=true;
+      else packets.push_back({received,feedback.raw,msg->sequence,msg->timestamp_us,counter,updated});
+    }
   });
   auto state = node->create_subscription<State>(base+"/state",qos,[&](State::ConstSharedPtr msg){
     double received = stamp(msg->header.stamp);
@@ -144,6 +155,7 @@ static int execute(int permit_fd, const fs::path& dir, const std::string& iface)
   try {
     while (rclcpp::ok()) {
       if (finish_callbacks) throw std::runtime_error("ROS 反馈线程已退出");
+      if (record_full) throw std::runtime_error("拉力记录缓冲区已满");
       const double now = seconds(), dt = now-previous;
       previous = now;
       double token;
@@ -171,7 +183,10 @@ static int execute(int permit_fd, const fs::path& dir, const std::string& iface)
           armed=now;
           attempted=true;
         }
-        if (!started && f.enabled && can.pattern==2 && std::min(f.state_at,can.status_at)>armed) started=now;
+        if (!started && f.enabled && can.pattern==2 && std::min(f.state_at,can.status_at)>armed) {
+          started=now;
+          record_start=started;
+        }
         if (!started && now-armed>.6) throw std::runtime_error("未确认使能："+std::to_string((now-armed)*1000)+" ms");
         if (started && (!f.enabled || can.pattern!=2)) throw std::runtime_error("驱动运行状态丢失");
         const double elapsed = started ? now-started : 0.;
@@ -187,13 +202,14 @@ static int execute(int permit_fd, const fs::path& dir, const std::string& iface)
         }
         if (done) break;
       }
-      deadline += 1ms;
+      deadline += period;
       const auto after=Clock::now();
-      if (deadline<after) deadline += ((after-deadline)/1ms+1)*1ms;
+      if (deadline<after) deadline += ((after-deadline)/period+1)*period;
       std::this_thread::sleep_until(deadline);
     }
     if (!rclcpp::ok()) result="ROS 已关闭";
   } catch (const std::exception& e) { result=e.what(); }
+  record_stop=seconds();
   if (attempted) {
     const double stop_at=seconds();
     bool disabled=false;
@@ -211,6 +227,8 @@ static int execute(int permit_fd, const fs::path& dir, const std::string& iface)
   finish_callbacks=true;
   callbacks.join();
   sol::export_csv(dir,p,rows,count);
+  if (!sol::export_force_csv(dir,p,packets,record_start.load(),record_stop.load(),rows,count))
+    result+=" · STM32 时间或序号回退，拉力表截至回退前";
   std::ofstream report;
   report.exceptions(std::ios::badbit | std::ios::failbit);
   report.open(dir/"result.txt");

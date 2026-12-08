@@ -25,9 +25,32 @@ int main(int argc, char** argv) {
   try { invalid.validate(); } catch (const std::runtime_error&) { rejected=true; }
   assert(rejected);
   std::vector<sol::Sample> samples;
-  for (int i=0; i<=1000; ++i) {
-    double t=i*.001, ref=p.reference(t,2);
-    samples.push_back({t,.001,ref,90.,-2.,2.,pid.step(p,ref,90,2,.001)});
+  for (int i=0; i<=200; ++i) {
+    double t=i*.005, ref=p.reference(t,2);
+    samples.push_back({t,.005,ref,90.,-2.,2.,pid.step(p,ref,90,2,.005)});
   }
-  if (argc==2) sol::export_csv(std::filesystem::u8path(argv[1]),p,samples,samples.size());
+  std::vector<sol::ForcePacket> packets;
+  for (uint32_t i=0; i<=1000; ++i) {
+    double raw = i==503 ? -9. : -2.;
+    packets.push_back({100+i*.001,raw,0xfffffff0u+i,0xffffff00u+i*1000u,i,true});
+  }
+  if (argc==2) {
+    auto dir=std::filesystem::u8path(argv[1]);
+    std::filesystem::create_directories(dir);
+    sol::export_csv(dir,p,samples,samples.size());
+    assert(sol::export_force_csv(dir,p,packets,100,101,samples,samples.size()));
+    std::ifstream force(dir/std::filesystem::u8path("拉力采样.csv"));
+    std::string line;
+    std::getline(force,line);
+    int data_rows=0;
+    while (std::getline(force,line)) {
+      if (data_rows==503) {
+        assert(line.find("0.503,")==0);
+        assert(line.find(",tension2,-9,9,")!=std::string::npos);
+      }
+      ++data_rows;
+    }
+    assert(data_rows==1001);
+
+  }
 }

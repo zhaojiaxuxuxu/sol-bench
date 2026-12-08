@@ -89,10 +89,10 @@ class Transport:
             if len(self.names) >= 7 and (len(val) < 7 or not val[6].bool_value):
                 self.config_ok = False
                 self.config_error = '电机驱动未确认配置成功，请查看驱动终端并核对版本'
-            if len(self.names) == 9 and (len(val) < 9 or val[7].double_value != 1000.
+            if len(self.names) == 9 and (len(val) < 9 or val[7].double_value != 200.
                                          or val[8].integer_value != r.channel):
                 self.config_ok = False
-                self.config_error = '请通过新版脚本启动选定通道的 1000 Hz 驱动'
+                self.config_error = '请通过新版脚本启动选定通道的 200 Hz 驱动'
         for _ in range(128):
             try: data=self.can.recv(16)
             except BlockingIOError: break
