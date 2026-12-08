@@ -27,7 +27,7 @@ void RobStrideMotor::init_socket() {
   rfilter[0].can_id =
       (motor_id << 8) | master_id | CAN_EFF_FLAG;
   rfilter[0].can_mask =
-      0xFFFF | CAN_EFF_FLAG | CAN_RTR_FLAG | CAN_ERR_FLAG;
+      0xFFFF | CAN_EFF_FLAG | CAN_RTR_FLAG;
 
   if (setsockopt(socket_fd, SOL_CAN_RAW, CAN_RAW_FILTER, &rfilter,
                  sizeof(rfilter)) < 0) {

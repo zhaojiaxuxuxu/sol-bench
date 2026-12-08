@@ -149,8 +149,8 @@ def observe(root, path, start_debug=False):
                     raise ValueError
                 sock = socket.socket(socket.PF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
                 address = motor << 8 | master
-                filters = (struct.pack('=II', 0x82000000 | address, 0xff00ffff)
-                           + struct.pack('=II', 0x91000000 | address, 0xffffffff))
+                filters = (struct.pack('=II', 0x82000000 | address, 0xdf00ffff)
+                           + struct.pack('=II', 0x91000000 | address, 0xdfffffff))
                 sock.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER, filters)
                 sock.setblocking(False)
                 sock.bind((interface,))

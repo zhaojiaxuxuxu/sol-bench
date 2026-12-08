@@ -65,8 +65,17 @@ if ! grep -qx '/stm32_bridge_node' <<< "$nodes"; then
     "$bridge" --ros-args -p "port:=$port" >"$logs/stm32.log" 2>&1 &
     children+=("$!")
 fi
-"$driver" --ros-args -p "can_interface:=$iface" -p "master_id:=$master_id" \
-    -p "bench_channel:=$channel" -p "motor_${channel}_id:=$motor_id" \
-    -p enable_on_start:=false -p control_rate_hz:=100.0 >"$logs/motor.log" 2>&1 &
-children+=("$!")
-"$gui" --config "$config" "$@"
+while true; do
+    "$driver" --ros-args -p "can_interface:=$iface" -p "master_id:=$master_id" \
+        -p "bench_channel:=$channel" -p "motor_${channel}_id:=$motor_id" \
+        -p enable_on_start:=false -p control_rate_hz:=100.0 >>"$logs/motor.log" 2>&1 &
+    motor_pid=$!
+    children+=("$motor_pid")
+    status=0
+    "$gui" --config "$config" "$@" || status=$?
+    if [[ $status -ne 75 ]]; then exit "$status"; fi
+    kill -TERM "$motor_pid" 2>/dev/null || true
+    wait "$motor_pid" 2>/dev/null || true
+    unset 'children[-1]'
+    motor_id=$(python3 -c 'import sys; from sol_bench.tracking_model import Settings; print(Settings.load(sys.argv[1]).motor_id)' "$config")
+done

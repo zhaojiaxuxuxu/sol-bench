@@ -25,6 +25,24 @@ class Settings:
     feedback_timeout_ms: float = 100.
     newton_per_raw: float = 0.
     wind_sign: int = 0
+    pos_kp: float = 1.
+    pos_ki: float = 0.
+    pos_kd: float = 0.
+    pos_ff: float = 0.
+    force_kp: float = .02
+    force_ki: float = 0.
+    force_kd: float = 0.
+    force_ff: float = 0.
+
+    def gains(self, mode):
+        prefix = 'pos' if mode == POSITION else 'force'
+        return tuple(getattr(self, prefix+'_'+key) for key in ('kp','ki','kd','ff'))
+
+    def with_gains(self, mode, gains):
+        if len(gains) != 4 or not all(map(math.isfinite,gains)) or min(gains[:3]) < 0:
+            raise ValueError('PID 增益须为非负有限数值，速度前馈须为有限数值')
+        prefix = 'pos' if mode == POSITION else 'force'
+        return replace(self, **dict(zip((prefix+'_kp',prefix+'_ki',prefix+'_kd',prefix+'_ff'), gains)))
 
     @classmethod
     def load(cls, path):
@@ -67,9 +85,32 @@ def read_ini(path):
             ini.read_file(stream)
     return ini
 
-def save(path, cfg):
-    path = Path(path)
+def select_device(path, cfg, motor, sensor):
+    if not 1 <= motor <= 255 or motor == cfg.master_id:
+        raise ValueError('电机 ID 应为 1 至 255，且与主机 ID 不同')
+    if sensor not in ('tension1', 'tension2'):
+        raise ValueError('请选择有效拉力通道')
     ini = read_ini(path)
+    motor_fields = ('angle_min_deg', 'angle_max_deg', 'wind_sign', 'pos_kp', 'pos_ki', 'pos_kd','pos_ff')
+    sensor_fields = ('newton_per_raw', 'max_force_n')
+    values = {}
+    for group, old, new, names in (
+        ('motor', cfg.motor_id, motor, motor_fields),
+        ('sensor', cfg.sensor, sensor, sensor_fields),
+        ('pair', f'{cfg.motor_id}.{cfg.sensor}', f'{motor}.{sensor}', ('force_kp','force_ki','force_kd','force_ff')),
+    ):
+        if old == new:
+            continue
+        ini[f'tracking.{group}.{old}'] = {k: str(getattr(cfg, k)) for k in names}
+        stored = ini[f'tracking.{group}.{new}'] if f'tracking.{group}.{new}' in ini else {}
+        for name in names:
+            values[name] = type(getattr(cfg, name))(stored.get(name, getattr(Settings(), name)))
+    save(path, replace(cfg, motor_id=motor, sensor=sensor, **values), ini)
+
+def save(path, cfg, ini=None):
+    path = Path(path)
+    if ini is None:
+        ini = read_ini(path)
     ini['tracking'] = {key: str(value) for key, value in vars(cfg).items()}
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = None
@@ -117,11 +158,33 @@ class Trial:
             return start + (self.target - start) * math.sin(math.pi * phase) ** 2
         return self.target
 
-    def command(self, ref, angle_rad, force_n, cfg):
-        speed = ((math.radians(ref) - angle_rad) if self.mode == POSITION else
-                 cfg.wind_sign * .02 * (ref - force_n))
+    def command(self, ref, angle_rad, force_n, cfg, pid, dt):
         # Do not request more travel than the remaining margin in one feedback timeout.
         horizon = cfg.feedback_timeout_ms * .001
         lower = max(-cfg.max_velocity_rad_s, (math.radians(cfg.angle_min_deg) - angle_rad) / horizon)
         upper = min(cfg.max_velocity_rad_s, (math.radians(cfg.angle_max_deg) - angle_rad) / horizon)
-        return max(lower, min(upper, speed))
+        if self.mode == POSITION:
+            return pid.step(math.radians(ref), angle_rad, dt, lower, upper)
+        if cfg.wind_sign < 0:
+            return -pid.step(ref, force_n, dt, -upper, -lower)
+        return pid.step(ref, force_n, dt, lower, upper)
+
+class VelocityPID:
+    def __init__(self, gains):
+        self.kp, self.ki, self.kd, self.feedforward = gains
+        self.integral = self.derivative = 0.
+        self.last = None
+
+    def step(self, target, measured, dt, lower, upper):
+        error = target - measured
+        if self.last is not None and dt > 0:
+            self.derivative += ((measured-self.last)/dt-self.derivative) * dt/(.08+dt)
+        self.last = measured
+        pd = self.feedforward + self.kp*error - self.kd*self.derivative
+        change = self.ki*error*max(0., dt)
+        proposed = pd+self.integral+change
+        if not all(map(math.isfinite, (pd, change, proposed))):
+            raise ValueError('PID 运算溢出，请减小增益')
+        if lower <= proposed <= upper or (proposed > upper and change < 0) or (proposed < lower and change > 0):
+            self.integral = max(lower, min(upper, self.integral+change))
+        return max(lower, min(upper, pd+self.integral))

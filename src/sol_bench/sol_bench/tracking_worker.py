@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from queue import Empty, Full
 from .transport import Transport
-from .tracking_model import FORCE, POSITION, save
+from .tracking_model import FORCE, POSITION, VelocityPID, save, select_device
 from .record import write_meta
 
 class TrackingBus(Transport):
@@ -20,7 +20,7 @@ class TrackingBus(Transport):
         self.pos_socket = socket.socket(socket.PF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
         reply = 0x91000000 | (cfg.motor_id << 8) | cfg.master_id
         self.pos_socket.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER,
-                                   struct.pack('=II', reply, 0xFFFFFFFF))
+                                   struct.pack('=II', reply, 0xDFFFFFFF))
         self.pos_socket.bind((cfg.can_interface,))
         self.pos_socket.setblocking(False)
         request = 0x91000000 | (cfg.master_id << 8) | cfg.motor_id
@@ -125,6 +125,10 @@ def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
                 try:
                     if phase != '观察' or bus.enabled:
                         raise ValueError('请等待驱动失能')
+                    if action == 'device':
+                        select_device(path, cfg, *value)
+                        events.put(('device', None))
+                        break
                     if action == 'settings':
                         save(path, value)
                         cfg = bus.rig = value
@@ -134,9 +138,15 @@ def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
                           and last_stop < issued and now-issued < .4):
                         if health or bus.pattern != 0:
                             raise ValueError(health or '请等待电机进入停止状态')
-                        start_value = bus.force if value.mode == FORCE else math.degrees(bus.angle)
-                        value.validate(cfg, start_value)
-                        trial = value
+                        trial, gains = value
+                        start_value = bus.force if trial.mode == FORCE else math.degrees(bus.angle)
+                        candidate = cfg.with_gains(trial.mode, gains)
+                        trial.validate(candidate, start_value)
+                        if candidate != cfg:
+                            save(path, candidate)
+                            cfg = bus.rig = candidate
+                            events.put(('settings', cfg))
+                        pid = VelocityPID(gains)
                         armed = now
                         phase = '确认使能'
                         result = ''
@@ -178,7 +188,7 @@ def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
                     elapsed = min(trial.seconds, elapsed)
                     target = trial.reference(elapsed, start_value)
                     done = elapsed >= trial.seconds
-                    speed = 0. if done else trial.command(target, bus.angle, bus.force, cfg)
+                    speed = 0. if done else trial.command(target, bus.angle, bus.force, cfg, pid, now-previous)
                     bus.send(speed, not done)
                     writer.writerow([elapsed, target if trial.mode == POSITION else '', math.degrees(bus.angle),
                                      target if trial.mode == FORCE else '', bus.force, bus.raw, speed])

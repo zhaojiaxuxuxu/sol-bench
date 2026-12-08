@@ -33,6 +33,7 @@ class Window:
         self.force = self.angle = math.nan
         self.plan = None
         self.pending = False
+        self.restart = False
         root.title('SOL · 电机跟踪台')
         root.minsize(670, 480)
         root.geometry('900x570')
@@ -44,6 +45,19 @@ class Window:
                  bg='#173630', padx=15).pack(side='right')
         body = ttk.Frame(root, padding=10)
         body.pack(fill='both', expand=True)
+        devices = ttk.Frame(body)
+        devices.pack(fill='x', pady=(0, 7))
+        self.motor_id = tk.StringVar(value=str(self.cfg.motor_id))
+        self.sensor = tk.StringVar(value=self.cfg.sensor)
+        ttk.Label(devices, text='电机 CAN ID').pack(side='left')
+        self.motor_box = ttk.Spinbox(devices, from_=1, to=255, width=5, textvariable=self.motor_id)
+        self.motor_box.pack(side='left', padx=(4,12))
+        ttk.Label(devices, text='拉力通道').pack(side='left')
+        self.sensor_box = ttk.Combobox(devices, values=('tension1','tension2'), width=10,
+                                       state='readonly', textvariable=self.sensor)
+        self.sensor_box.pack(side='left', padx=4)
+        self.switch = ttk.Button(devices, text='应用设备', command=self.apply_device)
+        self.switch.pack(side='left')
         readings = ttk.Frame(body)
         readings.pack(fill='x', pady=(0, 7))
         self.readings = []
@@ -81,6 +95,18 @@ class Window:
         ttk.Button(trial, text='停止 / 失能', command=self.halt).grid(row=3, column=1, sticky='ew')
         self.ref_note = tk.StringVar()
         ttk.Label(trial, textvariable=self.ref_note, wraplength=200).grid(row=4, columnspan=2, sticky='w')
+        self.pid_vars = {mode: [tk.StringVar(value=f'{v:g}') for v in self.cfg.gains(mode)]
+                         for mode in (POSITION, FORCE)}
+        self.pid_title = ttk.Label(trial)
+        self.pid_title.grid(row=5, columnspan=2, sticky='w', pady=(6,2))
+        self.pid_inputs = []
+        for row, key in enumerate(('Kp','Ki','Kd','速度前馈 (rad/s)'), 6):
+            ttk.Label(trial, text=key).grid(row=row,column=0,sticky='w')
+            entry = ttk.Entry(trial, width=14)
+            entry.grid(row=row,column=1)
+            self.pid_inputs.append(entry)
+        self.save_pid = ttk.Button(trial, text='保存 PID 和前馈', command=self.store_pid)
+        self.save_pid.grid(row=10,columnspan=2,sticky='ew',pady=4)
         limits = ttk.LabelFrame(body, text='限位与换算', padding=6)
         limits.pack(fill='x', pady=8)
         self.low = field(limits, '位置下限 (°)', self.cfg.angle_min_deg, 0)
@@ -122,6 +148,9 @@ class Window:
 
     def mode_changed(self):
         position = self.mode.get() == POSITION
+        self.pid_title.config(text='位置 PID · 误差 rad' if position else '拉力 PID · 误差 N')
+        for entry, var in zip(self.pid_inputs, self.pid_vars[self.mode.get()]):
+            entry.config(textvariable=var)
         self.target.set('')
         self.shapes.grid_remove() if position else self.shapes.grid()
         self.target_label.configure(text='目标绝对位置 (°)' if position else '目标 / 峰值 (N)')
@@ -139,11 +168,40 @@ class Window:
         self.stop.set()
         return 'break'
 
+    def apply_device(self):
+        if self.phase != '观察' or self.pending:
+            return
+        try:
+            motor = int(self.motor_id.get())
+        except ValueError:
+            self.notice.set('电机 CAN ID 需填写整数')
+            return
+        choice = motor, self.sensor.get()
+        if choice == (self.cfg.motor_id, self.cfg.sensor):
+            self.notice.set('当前设备已选中')
+            return
+        self.pending = True
+        self.commands.put(('device', time.monotonic(), choice))
+
     def settings(self, cfg):
         if self.phase != '观察' or self.pending:
             raise ValueError('请在停止后保存设置')
         self.pending = True
         self.commands.put(('settings', time.monotonic(), cfg))
+
+    def tuned(self):
+        mode = self.mode.get()
+        try:
+            gains = tuple(float(var.get()) for var in self.pid_vars[mode])
+        except ValueError as exc:
+            raise ValueError('Kp、Ki、Kd 和速度前馈都需要填写数字') from exc
+        return self.cfg.with_gains(mode, gains)
+
+    def store_pid(self):
+        try:
+            self.settings(self.tuned())
+        except ValueError as exc:
+            self.notice.set(str(exc))
 
     def limits(self):
         return self.cfg.with_limits(float(self.low.get()), float(self.high.get()), float(self.cap.get()), float(self.factor.get()))
@@ -166,6 +224,8 @@ class Window:
         try:
             if self.read_only or self.phase != '观察' or self.pending:
                 return
+            if (self.motor_id.get(),self.sensor.get()) != (str(self.cfg.motor_id),self.cfg.sensor):
+                raise ValueError('请先应用所选设备')
             if self.limits() != self.cfg:
                 raise ValueError('保护范围已更改，请先保存限值')
             trial = Trial(self.mode.get(), self.shape.get(), float(self.target.get()), float(self.duration.get()))
@@ -173,7 +233,8 @@ class Window:
                 self.confirm_direction()
                 return
             trial.validate(self.cfg, self.force if trial.mode == FORCE else self.angle)
-            self.commands.put(('start', time.monotonic(), trial))
+            gains = self.tuned().gains(trial.mode)
+            self.commands.put(('start', time.monotonic(), (trial, gains)))
             self.notice.set('')
         except ValueError as exc:
             self.notice.set(str(exc))
@@ -221,6 +282,10 @@ class Window:
             while True:
                 event, value = self.events.get_nowait()
                 self.pending = False
+                if event == 'device':
+                    self.restart = True
+                    self.close()
+                    return
                 if event == 'started':
                     self.plan = value
                     self.points.clear()
@@ -242,10 +307,16 @@ class Window:
                     var.set(text)
                 self.health.set(' · '.join(filter(None, [self.phase, problem, result])))
                 ready = self.phase == '观察'
-                self.start.config(state='normal' if ready and not problem and not self.read_only else 'disabled')
+                editable = ready and not self.pending
+                selected = (self.motor_id.get(), self.sensor.get()) == (str(self.cfg.motor_id), self.cfg.sensor)
+                self.start.config(state='normal' if editable and selected and not problem and not self.read_only else 'disabled')
+                self.switch.config(state='normal' if editable else 'disabled')
+                self.motor_box.config(state='normal' if editable else 'disabled')
+                self.sensor_box.config(state='readonly' if editable else 'disabled')
                 self.choices.config(state='readonly' if ready else 'disabled')
                 self.shapes.config(state='readonly' if ready else 'disabled')
-                for widget in (self.target_input, *self.duration_inputs):
+                self.save_pid.config(state='normal' if editable and not self.read_only else 'disabled')
+                for widget in (self.target_input, *self.duration_inputs, *self.pid_inputs):
                     widget.config(state='normal' if ready else 'disabled')
                 if self.plan and self.phase == '跟踪中':
                     trial, _, started = self.plan
@@ -283,7 +354,10 @@ def main():
     args = parser.parse_args()
     root = tk.Tk()
     try:
-        Window(root, args.config.expanduser(), args.observe)
+        window = Window(root, args.config.expanduser(), args.observe)
     except (OSError, ValueError, KeyError) as exc:
         parser.error(str(exc))
     root.mainloop()
+    if window.restart:
+        print('已保存设备选择，正在等待启动脚本重连。', flush=True)
+        return 75

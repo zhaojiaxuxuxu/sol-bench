@@ -37,7 +37,7 @@ class Transport:
         self.service=self.node.create_client(GetParameters,'/robstride_driver_node/get_parameters')
         self.can=socket.socket(socket.PF_CAN,socket.SOCK_RAW,socket.CAN_RAW)
         self.can.setsockopt(socket.SOL_CAN_RAW,socket.CAN_RAW_FILTER,
-            struct.pack('=II',0x82000000|(rig.motor_id<<8)|rig.master_id,0xFF00FFFF))
+            struct.pack('=II',0x82000000|(rig.motor_id<<8)|rig.master_id,0xDF00FFFF))
         self.can.bind((rig.can_interface,))
         self.can.setblocking(False)
 
