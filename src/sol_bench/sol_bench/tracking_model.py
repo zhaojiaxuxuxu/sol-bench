@@ -33,6 +33,8 @@ class Settings:
     force_ki: float = 0.
     force_kd: float = 0.
     force_ff: float = 0.
+    min_force_n: float = 0.
+    record_csv: int = 1
 
     def gains(self, mode):
         prefix = 'pos' if mode == POSITION else 'force'
@@ -67,13 +69,25 @@ class Settings:
         return replace(cfg, max_velocity_rad_s=min(.2, cfg.max_velocity_rad_s),
                        feedback_timeout_ms=min(100., cfg.feedback_timeout_ms))
 
-    def with_limits(self, low, high, cap, k):
-        if not (all(math.isfinite(x) for x in (low, high, cap)) and low < high and cap > 0):
-            raise ValueError('请填写有效的绝对角度范围和正数拉力上限')
+    def with_limits(self, low, high, cap, k, *, min_force_n=None):
+        floor = self.min_force_n if min_force_n is None else min_force_n
+        if not (math.isfinite(low) and math.isfinite(high) and low < high):
+            raise ValueError('位置下限必须小于上限，单位为度')
+        if not (math.isfinite(floor) and math.isfinite(cap) and floor < cap and cap > 0):
+            raise ValueError('拉力上下限须为有限数值，下限须小于上限，上限须大于 0 N')
         if not math.isfinite(k) or k == 0:
             raise ValueError('请输入已确认的非零拉力换算系数 k')
         return replace(self, angle_min_deg=low, angle_max_deg=high, max_force_n=cap,
-                       newton_per_raw=k)
+                       min_force_n=floor, newton_per_raw=k)
+
+    def force_limit_problem(self, value):
+        if not math.isfinite(value):
+            return '等待有效拉力读数'
+        if value < self.min_force_n:
+            return f'实测拉力 {value:.3f} N 低于下限 {self.min_force_n:g} N'
+        if value >= self.max_force_n:
+            return f'实测拉力 {value:.3f} N 达到或超过上限 {self.max_force_n:g} N'
+        return ''
 
     def force(self, raw):
         return raw * self.newton_per_raw if self.newton_per_raw else math.nan
@@ -92,7 +106,7 @@ def select_device(path, cfg, motor, sensor):
         raise ValueError('请选择有效拉力通道')
     ini = read_ini(path)
     motor_fields = ('angle_min_deg', 'angle_max_deg', 'wind_sign', 'pos_kp', 'pos_ki', 'pos_kd','pos_ff')
-    sensor_fields = ('newton_per_raw', 'max_force_n')
+    sensor_fields = ('newton_per_raw', 'min_force_n', 'max_force_n')
     values = {}
     for group, old, new, names in (
         ('motor', cfg.motor_id, motor, motor_fields),
@@ -104,7 +118,8 @@ def select_device(path, cfg, motor, sensor):
         ini[f'tracking.{group}.{old}'] = {k: str(getattr(cfg, k)) for k in names}
         stored = ini[f'tracking.{group}.{new}'] if f'tracking.{group}.{new}' in ini else {}
         for name in names:
-            values[name] = type(getattr(cfg, name))(stored.get(name, getattr(Settings(), name)))
+            default = getattr(Settings(), name)
+            values[name] = type(default)(stored.get(name, default))
     save(path, replace(cfg, motor_id=motor, sensor=sensor, **values), ini)
 
 def save(path, cfg, ini=None):
@@ -139,10 +154,11 @@ class Trial:
             if not cfg.angle_min_deg < self.target < cfg.angle_max_deg:
                 raise ValueError('位置目标必须在绝对角度范围内')
         elif self.mode == FORCE and self.shape in (STEP, PEAK):
-            if not 0 <= self.target < cfg.max_force_n:
-                raise ValueError('拉力目标必须非负且低于拉力上限')
-            if not math.isfinite(start) or start < 0:
-                raise ValueError('等待有效起始拉力，请核对带符号的换算系数')
+            if self.target < 0 or cfg.force_limit_problem(self.target):
+                raise ValueError('拉力目标须非负、大于等于下限且低于上限')
+            problem = cfg.force_limit_problem(start)
+            if problem:
+                raise ValueError(problem)
             if self.shape == PEAK and self.target <= start:
                 raise ValueError('单峰的指定峰值必须高于开始时的实测拉力')
             if not cfg.wind_sign:

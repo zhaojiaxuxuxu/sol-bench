@@ -69,11 +69,12 @@ class Window:
         self.low = field(limits, '位置下限 (°)', self.cfg.angle_min_deg, 0)
         self.high = field(limits, '位置上限 (°)', self.cfg.angle_max_deg, 0, 2)
         ttk.Button(limits, text='保存位置范围', command=self.save_range).grid(row=0,column=4,padx=6)
-        self.cap = field(limits, '拉力上限 (N)', self.cfg.max_force_n or '', 1)
-        self.factor = field(limits, '换算系数 k', self.cfg.newton_per_raw or '', 1, 2)
+        self.floor = field(limits, '拉力下限 (N)', self.cfg.min_force_n, 1)
+        self.cap = field(limits, '拉力上限 (N)', self.cfg.max_force_n or '', 1, 2)
+        self.factor = field(limits, '换算系数 k', self.cfg.newton_per_raw or '', 2)
         ttk.Button(limits, text='保存全部限值', command=self.save_limits).grid(row=1,column=4,padx=6)
         self.conversion = tk.StringVar(value='拉力 (N) = 原始值 × k')
-        ttk.Label(limits, textvariable=self.conversion).grid(row=2,column=0,columnspan=5,sticky='w',padx=5)
+        ttk.Label(limits, textvariable=self.conversion).grid(row=2,column=2,columnspan=3,sticky='w',padx=5)
         readings = ttk.Frame(body)
         readings.pack(fill='x', pady=(0, 7))
         self.readings = []
@@ -117,20 +118,23 @@ class Window:
         self.start = ttk.Button(trial, text='开始跟踪', command=self.begin, state='disabled')
         self.start.grid(row=3, column=0, sticky='ew', pady=7)
         ttk.Button(trial, text='停止 / 失能', command=self.halt).grid(row=3, column=1, sticky='ew')
+        self.record_csv = tk.BooleanVar(value=bool(self.cfg.record_csv))
+        self.record_box = ttk.Checkbutton(trial, text='保存本次数据到桌面 (CSV)', variable=self.record_csv)
+        self.record_box.grid(row=4, columnspan=2, sticky='w')
         self.ref_note = tk.StringVar()
-        ttk.Label(trial, textvariable=self.ref_note, wraplength=200).grid(row=4, columnspan=2, sticky='w')
+        ttk.Label(trial, textvariable=self.ref_note, wraplength=200).grid(row=5, columnspan=2, sticky='w')
         self.pid_vars = {mode: [tk.StringVar(value=f'{v:g}') for v in self.cfg.gains(mode)]
                          for mode in (POSITION, FORCE)}
         self.pid_title = ttk.Label(trial)
-        self.pid_title.grid(row=5, columnspan=2, sticky='w', pady=(6,2))
+        self.pid_title.grid(row=6, columnspan=2, sticky='w', pady=(6,2))
         self.pid_inputs = []
-        for row, key in enumerate(('Kp','Ki','Kd','速度前馈 (rad/s)'), 6):
+        for row, key in enumerate(('Kp','Ki','Kd','速度前馈 (rad/s)'), 7):
             ttk.Label(trial, text=key).grid(row=row,column=0,sticky='w')
             entry = ttk.Entry(trial, width=14)
             entry.grid(row=row,column=1)
             self.pid_inputs.append(entry)
         self.save_pid = ttk.Button(trial, text='保存 PID 和前馈', command=self.store_pid)
-        self.save_pid.grid(row=10,columnspan=2,sticky='ew',pady=4)
+        self.save_pid.grid(row=11,columnspan=2,sticky='ew',pady=4)
         self.notice = tk.StringVar()
         self.health = tk.StringVar()
         ttk.Label(body, textvariable=self.health, wraplength=650).pack(anchor='w')
@@ -221,7 +225,12 @@ class Window:
             self.notice.set(str(exc))
 
     def limits(self):
-        return self.cfg.with_limits(float(self.low.get()), float(self.high.get()), float(self.cap.get()), float(self.factor.get()))
+        try:
+            low, high, floor, cap, factor = (float(field.get()) for field in
+                (self.low, self.high, self.floor, self.cap, self.factor))
+        except ValueError as exc:
+            raise ValueError('请填写位置上下限、拉力上下限和换算系数 k') from exc
+        return self.cfg.with_limits(low, high, cap, factor, min_force_n=floor)
 
     def save_limits(self):
         try:
@@ -260,7 +269,7 @@ class Window:
                 return
             trial.validate(self.cfg, self.force if trial.mode == FORCE else self.angle)
             gains = self.tuned().gains(trial.mode)
-            self.commands.put(('start', time.monotonic(), (trial, gains)))
+            self.commands.put(('start', time.monotonic(), (trial, gains, self.record_csv.get())))
             self.notice.set('')
         except ValueError as exc:
             self.notice.set(str(exc))
@@ -353,6 +362,7 @@ class Window:
                 self.choices.config(state='readonly' if ready else 'disabled')
                 self.shapes.config(state='readonly' if ready else 'disabled')
                 self.save_pid.config(state='normal' if editable and not self.read_only else 'disabled')
+                self.record_box.config(state='normal' if editable and not self.read_only else 'disabled')
                 for widget in (self.target_input, *self.duration_inputs, *self.pid_inputs):
                     widget.config(state='normal' if ready else 'disabled')
                 if self.plan and self.phase == '跟踪中':

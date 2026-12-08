@@ -112,9 +112,13 @@ class Transport:
         if now-self.st>age: return 'ROS 电机状态过期'
         if self.error: return f'驱动故障 0x{self.error:02X}'
         if not all(map(math.isfinite,(self.angle,self.force,self.velocity))): return '无效传感器读数'
-        if abs(self.force)>=r.max_force_n: return '达到拉力保护值'
+        force_problem = self.force_limit_problem()
+        if force_problem: return force_problem
         if not r.angle_min_deg<math.degrees(self.angle)<r.angle_max_deg: return '达到卷筒行程边界'
         return ''
+
+    def force_limit_problem(self):
+        return '达到拉力保护值' if abs(self.force) >= self.rig.max_force_n else ''
 
     def send(self,value,enable):
         m=self.msg_type()

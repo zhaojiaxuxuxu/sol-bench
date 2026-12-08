@@ -4,6 +4,7 @@ import math
 import socket
 import struct
 import time
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from queue import Empty, Full
@@ -52,16 +53,17 @@ class TrackingBus(Transport):
         self.angle = self.position
 
     def health(self, now):
-        if self.rig.angle_min_deg >= self.rig.angle_max_deg or self.rig.max_force_n <= 0:
-            return '请保存位置范围和拉力上限'
+        if (self.rig.angle_min_deg >= self.rig.angle_max_deg or self.rig.max_force_n <= 0
+                or self.rig.min_force_n >= self.rig.max_force_n):
+            return '请保存有效的位置范围和拉力上下限'
         if not self.rig.newton_per_raw:
             return '请填写已确认的拉力换算系数 k'
         if now - self.position_time > self.rig.feedback_timeout_ms * .001:
             return '等待电机机械角度 0x7019'
-        problem = super().health(now)
-        if not problem and self.force < 0:
-            return '换算拉力为负，请核对传感器调零和系数符号'
-        return problem
+        return super().health(now)
+
+    def force_limit_problem(self):
+        return self.rig.force_limit_problem(self.force)
 
     def convert_force(self, raw):
         return self.rig.force(raw)
@@ -93,6 +95,7 @@ def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
             log = None
             meta['结果'] = reason
             write_meta(trial_folder, meta)
+            result = f'{reason} · 已保存 {trial_folder.name}/跟踪.csv'
 
     try:
         bus = TrackingBus(cfg)
@@ -138,9 +141,9 @@ def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
                           and last_stop < issued and now-issued < .4):
                         if health or bus.pattern != 0:
                             raise ValueError(health or '请等待电机进入停止状态')
-                        trial, gains = value
+                        trial, gains, record_csv = value
                         start_value = bus.force if trial.mode == FORCE else math.degrees(bus.angle)
-                        candidate = cfg.with_gains(trial.mode, gains)
+                        candidate = replace(cfg.with_gains(trial.mode, gains), record_csv=int(record_csv))
                         trial.validate(candidate, start_value)
                         if candidate != cfg:
                             save(path, candidate)
@@ -167,17 +170,19 @@ def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
                     started = now
                     phase = '跟踪中'
                     events.put(('started', (trial, start_value, started)))
-                    trial_folder = Path(folder) / datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-                    trial_folder.mkdir(parents=True)
-                    meta = {'试验编号': trial_folder.name, '开始时间': datetime.now().isoformat(),
-                            '试验类型': trial.mode, '曲线': trial.shape if trial.mode == FORCE else '',
-                            '目标': trial.target, '时长(s)': trial.seconds,
-                            '参考起点': start_value, '结果': '进行中', **vars(cfg)}
-                    write_meta(trial_folder, meta)
-                    log = (trial_folder / '跟踪.csv').open('x', newline='', encoding='utf-8-sig')
-                    writer = csv.writer(log)
-                    writer.writerow(['时间(s)', '目标角度(°)', '实测角度(°)', '目标拉力(N)',
-                                     '实测拉力(N)', '传感器原值', '指令速度(rad/s)'])
+                    if cfg.record_csv:
+                        trial_folder = Path(folder) / datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+                        trial_folder.mkdir(parents=True)
+                        meta = {'试验编号': trial_folder.name, '开始时间': datetime.now().isoformat(),
+                                '试验类型': trial.mode, '曲线': trial.shape if trial.mode == FORCE else '',
+                                '目标': trial.target, '时长(s)': trial.seconds,
+                                '参考起点': start_value, '结果': '进行中', **vars(cfg)}
+                        write_meta(trial_folder, meta)
+                        log = (trial_folder / '跟踪.csv').open('x', newline='', encoding='utf-8-sig')
+                        writer = csv.writer(log)
+                        writer.writerow(['时间(s)', '目标角度(°)', '实测角度(°)', '目标拉力(N)',
+                                         '实测拉力(N)', '传感器原值', '指令速度(rad/s)', '电机CAN ID',
+                                         '拉力通道', '跟踪模式', 'Kp', 'Ki', 'Kd', '速度前馈(rad/s)'])
             elif phase == '跟踪中':
                 elapsed = now - started
                 if not bus.enabled or bus.pattern != 2:
@@ -190,8 +195,10 @@ def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
                     done = elapsed >= trial.seconds
                     speed = 0. if done else trial.command(target, bus.angle, bus.force, cfg, pid, now-previous)
                     bus.send(speed, not done)
-                    writer.writerow([elapsed, target if trial.mode == POSITION else '', math.degrees(bus.angle),
-                                     target if trial.mode == FORCE else '', bus.force, bus.raw, speed])
+                    if log is not None:
+                        writer.writerow([elapsed, target if trial.mode == POSITION else '', math.degrees(bus.angle),
+                                         target if trial.mode == FORCE else '', bus.force, bus.raw, speed,
+                                         cfg.motor_id, cfg.sensor, trial.mode, *gains])
                     if done:
                         disable('已完成')
             if now - last_update >= .05:
