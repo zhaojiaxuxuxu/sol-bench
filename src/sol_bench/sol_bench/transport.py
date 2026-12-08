@@ -7,6 +7,7 @@ import time
 class Transport:
     def __init__(self,rig):
         import rclpy
+        from rclpy.executors import SingleThreadedExecutor
         from rclpy.qos import qos_profile_sensor_data, QoSProfile, ReliabilityPolicy
         from rcl_interfaces.srv import GetParameters
         from ankle_interfaces.msg import AnkleSensorState, MotorCommand, MotorState
@@ -40,6 +41,8 @@ class Transport:
             struct.pack('=II',0x82000000|(rig.motor_id<<8)|rig.master_id,0xDF00FFFF))
         self.can.bind((rig.can_interface,))
         self.can.setblocking(False)
+        self.executor = SingleThreadedExecutor(context=self.node.context)
+        self.executor.add_node(self.node)
 
     def sensor_cb(self,m):
         count=getattr(m,'force'+self.rig.sensor[-1]+'_parse_count')
@@ -59,16 +62,17 @@ class Transport:
 
     def poll(self):
         for _ in range(5):
-            self.ros.spin_once(self.node,timeout_sec=0.)
+            self.executor.spin_once(timeout_sec=0.)
         now=time.monotonic()
         if now-self.last_check>.25:
             self.last_check=now
             self.link_ok=(self.node.count_publishers(self.topic)==1 and self.pub.get_subscription_count()==1)
-            if self.query is None and self.service.service_is_ready():
+            service_ready = self.service.service_is_ready()
+            if self.query is None and service_ready:
                 request=self.request_type()
                 request.names=self.names
                 self.query=self.service.call_async(request)
-            elif not self.service.service_is_ready():
+            elif not service_ready:
                 self.config_ok=False
         if self.query is not None and self.query.done():
             val=self.query.result().values
@@ -130,6 +134,8 @@ class Transport:
 
     def close(self):
         self.can.close()
+        self.executor.remove_node(self.node)
+        self.executor.shutdown()
         self.node.destroy_node()
         if self.ros.ok(): self.ros.shutdown()
 

@@ -97,7 +97,9 @@ def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
     try:
         bus = TrackingBus(cfg)
         recorder = TrialCsv(events)
+        deadline = sleep_started = previous = time.monotonic()
         while True:
+            poll_started = time.monotonic()
             bus.poll()
             now = time.monotonic()
             health = bus.health(now)
@@ -114,6 +116,9 @@ def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
             reason = health or ('已停止' if interrupted else '')
             if active and interval > .05:
                 timing = f'控制周期超时：实测 {interval*1000:.1f} ms，阈值 50 ms'
+                timing += (f'（上轮处理 {(sleep_started-previous)*1000:.1f}，'
+                           f'等待 {(poll_started-sleep_started)*1000:.1f}，'
+                           f'本轮读反馈 {(now-poll_started)*1000:.1f} ms）')
                 reason = f'{reason} · {timing}' if reason else timing
             if active and (reason or (recording and recorder.error)):
                 disable(reason or recorder.error)
@@ -123,6 +128,21 @@ def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
             # Discard queued starts on a stop, even when it preceded driver acknowledgement.
             cancel_pending = stop.is_set()
             stop.clear()
+            if phase == '准备使能':
+                # Settings may have been fsynced while disabled. Revalidate the
+                # request and fresh feedback before issuing the first enable.
+                try:
+                    if interrupted or cancel_pending or now - start_request_time >= .4:
+                        raise ValueError('启动已取消或请求过期，请重新开始')
+                    if health or bus.enabled or bus.pattern != 0:
+                        raise ValueError(health or '请等待驱动失能')
+                    start_value = bus.force if trial.mode == FORCE else math.degrees(bus.angle)
+                    trial.validate(cfg, start_value)
+                    armed = now
+                    phase = '确认使能'
+                except ValueError as exc:
+                    phase = '观察'
+                    result = str(exc)
             try:
                 action, issued, value = commands.get_nowait()
             except Empty:
@@ -155,8 +175,8 @@ def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
                             cfg = bus.rig = candidate
                             events.put(('settings', cfg))
                         pid = VelocityPID(gains)
-                        armed = now
-                        phase = '确认使能'
+                        start_request_time = issued
+                        phase = '准备使能'
                         result = ''
                 except (ValueError, OSError) as exc:
                     events.put(('info', str(exc)))
@@ -168,10 +188,13 @@ def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
                         and max(now-bus.ct, now-bus.st) <= age):
                     phase = '观察'
             elif phase == '确认使能':
-                bus.send(0., True)
-                if now - armed > .6:
+                if stop.is_set() or closing.is_set():
+                    disable('已停止')
+                elif now - armed > .6:
                     disable(f'驱动未确认使能：已等待 {(now-armed)*1000:.1f} ms，阈值 600 ms')
-                elif bus.enabled and bus.pattern == 2 and min(bus.st, bus.ct) > armed:
+                else:
+                    bus.send(0., True)
+                if phase == '确认使能' and bus.enabled and bus.pattern == 2 and min(bus.st, bus.ct) > armed:
                     started = now
                     phase = '跟踪中'
                     events.put(('started', (trial, start_value, started)))
@@ -218,7 +241,13 @@ def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
                     pass
                 last_update = now
             previous = now
-            time.sleep(max(0., .01 - (time.monotonic()-now)))
+            sleep_started = time.monotonic()
+            deadline += .01
+            if deadline < sleep_started:
+                # Skip missed ticks. Never replay a backlog of velocity commands.
+                missed = math.floor((sleep_started-deadline) / .01) + 1
+                deadline += missed * .01
+            time.sleep(max(0., deadline-sleep_started))
     except Exception as exc:
         events.put(('fatal', str(exc)))
     finally:

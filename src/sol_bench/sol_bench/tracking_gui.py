@@ -30,6 +30,7 @@ class Window:
         self.raw = math.nan
         self.stamp = -math.inf
         self.points = deque(maxlen=6500)
+        self.last_draw = -math.inf
         self.force = self.angle = math.nan
         self.plan = None
         self.pending = False
@@ -373,9 +374,13 @@ class Window:
                     t = self.stamp - started
                     if 0 <= t <= trial.seconds:
                         self.points.append((t, force if trial.mode==FORCE else angle))
-                self.draw()
         except Empty:
             pass
+        # Drain all samples above; redraw the graph at most once per 100 ms.
+        paint_time = time.monotonic()
+        if self.stamp > self.last_draw and paint_time - self.last_draw >= .1:
+            self.draw()
+            self.last_draw = paint_time
         receiving = time.monotonic() - self.last_usb < .5
         self.usb_status.set('STM32 · 正在收包' if receiving else 'STM32 · 等待数据')
         if time.monotonic() - self.stamp > .4:
