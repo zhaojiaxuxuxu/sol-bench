@@ -5,7 +5,7 @@ import struct
 import time
 
 class Transport:
-    def __init__(self,rig):
+    def __init__(self,rig,publish_commands=True):
         import rclpy
         from rclpy.executors import SingleThreadedExecutor
         from rclpy.qos import qos_profile_sensor_data, QoSProfile, ReliabilityPolicy
@@ -17,7 +17,8 @@ class Transport:
         self.rig=rig
         self.msg_type=MotorCommand
         self.topic=f'/ankle/motor_{rig.channel}/cmd'
-        self.pub=self.node.create_publisher(MotorCommand,self.topic,1)
+        self.pub=self.node.create_publisher(MotorCommand,self.topic,1) if publish_commands else None
+        self.expected_publishers=int(publish_commands)
         qos=QoSProfile(depth=1,reliability=ReliabilityPolicy.BEST_EFFORT)
         self.node.create_subscription(AnkleSensorState,'/ankle/sensor_state',self.sensor_cb,qos)
         self.node.create_subscription(MotorState,f'/ankle/motor_{rig.channel}/state',self.state_cb,qos)
@@ -66,7 +67,8 @@ class Transport:
         now=time.monotonic()
         if now-self.last_check>.25:
             self.last_check=now
-            self.link_ok=(self.node.count_publishers(self.topic)==1 and self.pub.get_subscription_count()==1)
+            self.link_ok=(self.node.count_publishers(self.topic)==self.expected_publishers and
+                          self.node.count_subscribers(self.topic)==1)
             service_ready = self.service.service_is_ready()
             if self.query is None and service_ready:
                 request=self.request_type()
@@ -84,9 +86,13 @@ class Transport:
                  val[3].integer_value==2 and val[4].double_value>=r.max_velocity_rad_s and
                  20<=val[5].double_value<=100)
             self.config_error='驱动参数与配置不符（通道、型号、限速或超时）'
-            if len(self.names) == 7 and (len(val) < 7 or not val[6].bool_value):
+            if len(self.names) >= 7 and (len(val) < 7 or not val[6].bool_value):
                 self.config_ok = False
                 self.config_error = '电机驱动未确认配置成功，请查看驱动终端并核对版本'
+            if len(self.names) == 9 and (len(val) < 9 or val[7].double_value != 1000.
+                                         or val[8].integer_value != r.channel):
+                self.config_ok = False
+                self.config_error = '请通过新版脚本启动选定通道的 1000 Hz 驱动'
         for _ in range(128):
             try: data=self.can.recv(16)
             except BlockingIOError: break

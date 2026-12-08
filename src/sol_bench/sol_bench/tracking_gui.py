@@ -3,7 +3,6 @@ import math
 import multiprocessing as mp
 import time
 import tkinter as tk
-from collections import deque
 from dataclasses import replace
 from pathlib import Path
 from queue import Empty
@@ -29,10 +28,10 @@ class Window:
         self.phase = '观察'
         self.raw = math.nan
         self.stamp = -math.inf
-        self.points = deque(maxlen=6500)
-        self.last_draw = -math.inf
+        self.points = []
+        self.plot_mode = FORCE
+        self.native_active = False
         self.force = self.angle = math.nan
-        self.plan = None
         self.pending = False
         self.restart = False
         root.title('SOL · 电机跟踪台')
@@ -77,7 +76,8 @@ class Window:
         self.conversion = tk.StringVar(value='拉力 (N) = 原始值 × k')
         ttk.Label(limits, textvariable=self.conversion).grid(row=2,column=2,columnspan=3,sticky='w',padx=5)
         readings = ttk.Frame(body)
-        readings.pack(fill='x', pady=(0, 7))
+        if read_only:
+            readings.pack(fill='x', pady=(0, 7))
         self.readings = []
         for i, title in enumerate(('电机绝对角度 (°)', '当前拉力 (N)', self.cfg.sensor+' 原始值')):
             box = tk.Frame(readings, bg='#e5f2eb' if i==1 else 'white', padx=12, pady=6)
@@ -146,10 +146,9 @@ class Window:
         device.add_command(label='收绳方向…', command=self.confirm_direction)
         menu.add_cascade(label='设备', menu=device)
         root.configure(menu=menu)
+        self.chart.bind('<Configure>', lambda _: self.draw() if not self.native_active else None)
         self.choices.bind('<<ComboboxSelected>>', lambda _: self.mode_changed())
         self.shapes.bind('<<ComboboxSelected>>', lambda _: self.mode_changed())
-        for var in (self.target, self.duration):
-            var.trace_add('write', lambda *_: self.reset_preview())
         self.mode_changed()
         ctx = mp.get_context('spawn')
         self.commands, self.updates, self.events = ctx.Queue(), ctx.Queue(4), ctx.Queue()
@@ -179,13 +178,6 @@ class Window:
         self.ref_note.set('跟踪编码器绝对角度' if position else
                           ('以当前实测拉力为起点，半程到峰，末端回到起点' if self.shape.get()==PEAK
                            else '切换到指定拉力并保持'))
-        self.reset_preview()
-
-    def reset_preview(self):
-        if self.phase == '观察':
-            self.plan = None
-            self.points.clear()
-
     def halt(self):
         self.stop.set()
         return 'break'
@@ -271,6 +263,8 @@ class Window:
             trial.validate(self.cfg, self.force if trial.mode == FORCE else self.angle)
             gains = self.tuned().gains(trial.mode)
             self.commands.put(('start', time.monotonic(), (trial, gains, self.record_csv.get())))
+            self.pending = True
+            self.start.config(state='disabled')
             self.notice.set('')
         except ValueError as exc:
             self.notice.set(str(exc))
@@ -278,21 +272,15 @@ class Window:
     def draw(self):
         canvas = self.chart
         canvas.delete('all')
-        unit = '°' if self.mode.get() == POSITION else 'N'
-        canvas.create_text(8, 8, anchor='nw', text=f'{self.mode.get()} ({unit})     实测 ━     目标 ┄')
-        if self.plan is None:
-            try:
-                trial = Trial(self.mode.get(), self.shape.get(), float(self.target.get()), float(self.duration.get()))
-                start = self.force if trial.mode == FORCE else self.angle
-                if not math.isfinite(start) or not math.isfinite(trial.target) or not .1 <= trial.seconds <= 300:
-                    return
-            except ValueError:
-                return
-        else:
-            trial, start, _ = self.plan
-        expected = [(trial.seconds*i/100, trial.reference(trial.seconds*i/100, start)) for i in range(101)]
-        expected.insert(0,(0.,start))
-        values = [v for _,v in expected]+[v for _,v in self.points if math.isfinite(v)]
+        if not self.points:
+            canvas.create_text(12, 14, anchor='nw', text='试验结束后显示表格中的目标和实测曲线')
+            return
+        unit = '°' if self.plot_mode == POSITION else 'N'
+        canvas.create_text(8, 8, anchor='nw', text=f'{self.plot_mode} ({unit})     实测 ━     目标 ┄')
+        expected = [(t,r) for t,r,_ in self.points]
+        measured = [(t,y) for t,_,y in self.points]
+        duration = max(.001,self.points[-1][0])
+        values = [v for _,v in expected]+[v for _,v in measured]
         low, high = min(values), max(values)
         pad = max(.1, (high-low)*.12)
         low, high = low-pad, high+pad
@@ -302,12 +290,12 @@ class Window:
             canvas.create_line(54,y,width-14,y,fill='#dce5df')
             canvas.create_text(50,y,anchor='e',text=f'{low+(high-low)*i/4:.2f}')
             x = 54+(width-68)*i/4
-            canvas.create_text(x,height-10,text=f'{trial.seconds*i/4:g}s')
-        for series, color, dash in ((expected,'#a35312',(5,4)), (self.points,'#006b65',())):
+            canvas.create_text(x,height-10,text=f'{duration*i/4:g}s')
+        for series, color, dash in ((expected,'#a35312',(5,4)), (measured,'#006b65',())):
             line = []
             for t,value in series:
                 if math.isfinite(value):
-                    line.extend((54+(width-68)*t/trial.seconds,
+                    line.extend((54+(width-68)*t/duration,
                                  height-27-(height-69)*(value-low)/(high-low)))
             if len(line)>=4:
                 canvas.create_line(line,fill=color,width=2,dash=dash)
@@ -325,10 +313,25 @@ class Window:
                     self.restart = True
                     self.close()
                     return
-                if event == 'started':
-                    self.plan = value
-                    self.points.clear()
-                    self.points.append((0.,value[1]))
+                if event == 'native_start':
+                    self.native_active = True
+                    self.points = []
+                    self.phase = '跟踪中'
+                    self.health.set('C++ 试验 · 目标 1000 Hz · 按空格停止')
+                    self.usb_status.set('试验进行中')
+                    for var in self.readings:
+                        var.set('试验中')
+                    self.conversion.set('')
+                    self.chart.delete('all')
+                    self.chart.create_text(12,14,anchor='nw',text='正在记录，结束后绘图')
+                    for widget in (self.start,self.switch,self.motor_box,self.sensor_box,self.choices,
+                                   self.shapes,self.save_pid,self.record_box):
+                        widget.config(state='disabled')
+                elif event == 'plot':
+                    self.plot_mode, self.points = value
+                elif event == 'native_end':
+                    self.native_active = False
+                    self.draw()
                 elif event == 'settings':
                     self.cfg = value
                     self.notice.set('设置已保存，下次启动自动加载')
@@ -340,6 +343,9 @@ class Window:
             while True:
                 (self.phase, problem, result, angle, self.raw, force,
                  ref, mode, self.stamp, sequence) = self.updates.get_nowait()
+                if self.native_active:
+                    self.phase = '跟踪中'
+                    continue
                 if sequence is not None and sequence != self.last_sequence:
                     self.last_sequence = sequence
                     self.last_usb = self.stamp
@@ -348,13 +354,16 @@ class Window:
                 force = self.cfg.force(self.raw)
                 force_text = display(force) if self.cfg.newton_per_raw else '待标定'
                 self.angle, self.force = angle, force
-                if math.isfinite(self.raw) and math.isfinite(force):
+                if not self.read_only:
+                    self.conversion.set(f'{self.cfg.sensor} · 拉力 (N) = 原始值 × {self.cfg.newton_per_raw:g}')
+                elif math.isfinite(self.raw) and math.isfinite(force):
                     self.conversion.set(f'{self.cfg.sensor} 原始值 {self.raw:.3f} × k ({self.cfg.newton_per_raw:g}) = {force:.3f} N')
                 else:
                     self.conversion.set(f'拉力 (N) = {self.cfg.sensor} 原始值 × k　' +
                                         ('等待新的拉力数据' if self.cfg.newton_per_raw else '请填写已确认的换算系数'))
-                for var, text in zip(self.readings,(display(angle),force_text,display(self.raw))):
-                    var.set(text)
+                if self.read_only:
+                    for var, text in zip(self.readings,(display(angle),force_text,display(self.raw))):
+                        var.set(text)
                 self.health.set(' · '.join(filter(None, [self.phase, problem, result])))
                 ready = self.phase == '观察'
                 editable = ready and not self.pending
@@ -369,18 +378,11 @@ class Window:
                 self.record_box.config(state='normal' if editable and not self.read_only else 'disabled')
                 for widget in (self.target_input, *self.duration_inputs, *self.pid_inputs):
                     widget.config(state='normal' if ready else 'disabled')
-                if self.plan and self.phase == '跟踪中':
-                    trial, _, started = self.plan
-                    t = self.stamp - started
-                    if 0 <= t <= trial.seconds:
-                        self.points.append((t, force if trial.mode==FORCE else angle))
         except Empty:
             pass
-        # Drain all samples above; redraw the graph at most once per 100 ms.
-        paint_time = time.monotonic()
-        if self.stamp > self.last_draw and paint_time - self.last_draw >= .1:
-            self.draw()
-            self.last_draw = paint_time
+        if self.native_active and self.child.is_alive():
+            self.root.after(50,self.tick)
+            return
         receiving = time.monotonic() - self.last_usb < .5
         self.usb_status.set('STM32 · 正在收包' if receiving else 'STM32 · 等待数据')
         if time.monotonic() - self.stamp > .4:

@@ -1,5 +1,10 @@
 """Motor writes run outside Tk's event loop. Only the configured ROS driver can actuate."""
+import csv
 import math
+import os
+import subprocess
+import tempfile
+from contextlib import ExitStack
 import socket
 import struct
 import time
@@ -8,13 +13,13 @@ from datetime import datetime
 from pathlib import Path
 from queue import Empty, Full
 from .transport import Transport
-from .tracking_model import FORCE, POSITION, VelocityPID, save, select_device
-from .tracking_csv import TrialCsv
+from .tracking_model import FORCE, POSITION, save, select_device
+from .record import write_meta
 
 class TrackingBus(Transport):
     def __init__(self, cfg):
-        super().__init__(cfg)
-        self.names.append(f'motor_{cfg.channel}_configured')
+        super().__init__(cfg, publish_commands=False)
+        self.names.extend((f'motor_{cfg.channel}_configured', 'control_rate_hz', 'bench_channel'))
         self.last_query = self.position_time = -math.inf
         self.position = math.nan
         self.pos_socket = socket.socket(socket.PF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
@@ -71,198 +76,213 @@ class TrackingBus(Transport):
         self.pos_socket.close()
         super().close()
 
+
+def read_plot(table, trial):
+    """Keep endpoints and extrema from the exported table for each screen bin."""
+    unit = '角度(°)' if trial.mode == POSITION else '拉力(N)'
+    buckets = {}
+    count = 0
+    first = last = max_ms = 0.
+    with table.open(encoding='utf-8-sig', newline='') as stream:
+        for row in csv.DictReader(stream):
+            t = float(row['时间(s)'])
+            point = (t, float(row['目标'+unit]), float(row['实测'+unit]))
+            if count == 0:
+                first = t
+            last = t
+            count += 1
+            max_ms = max(max_ms, float(row['控制周期(ms)']))
+            key = int(t / trial.seconds * 500)
+            if key not in buckets:
+                buckets[key] = [point]*6
+            b = buckets[key]
+            b[1] = point
+            for col, idx in ((1,2), (2,4)):
+                if point[col] < b[idx][col]:
+                    b[idx] = point
+                if point[col] > b[idx+1][col]:
+                    b[idx+1] = point
+    points = [p for b in buckets.values() for p in sorted(set(b))]
+    hz = (count-1)/(last-first) if count > 1 and last > first else 0.
+    return points, count, hz, max_ms
+
+
+def perform_trial(bus, cfg, trial, folder, events, stop, closing, heartbeat):
+    binary = os.environ.get('SOL_TRACKING_BINARY')
+    if not binary:
+        from ament_index_python.packages import get_package_prefix
+        binary = str(Path(get_package_prefix('robstride_driver'))/'lib/robstride_driver/sol_tracking_1khz')
+    with ExitStack() as stack:
+        opened = datetime.now()
+        if cfg.record_csv:
+            dest = Path(folder)/opened.strftime('%Y%m%d_%H%M%S_%f')
+            dest.mkdir(parents=True)
+        else:
+            dest = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='sol-trial-')))
+        values = (cfg.channel, cfg.motor_id, cfg.master_id, int(cfg.sensor[-1]), cfg.wind_sign,
+                  int(trial.mode==POSITION), int(trial.shape=='单峰'), cfg.angle_min_deg, cfg.angle_max_deg,
+                  cfg.min_force_n, cfg.max_force_n, cfg.newton_per_raw, cfg.max_velocity_rad_s,
+                  cfg.feedback_timeout_ms*.001, trial.target, trial.seconds, *cfg.gains(trial.mode))
+        (dest/'trial.cfg').write_text(' '.join(map(str, values)), encoding='ascii')
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        stack.callback(parent.close)
+        stack.callback(child.close)
+        parent.setblocking(False)
+        log = stack.enter_context((dest/'控制器.log').open('w',encoding='utf-8'))
+        proc = subprocess.Popen([binary,str(child.fileno()),str(dest),cfg.can_interface],
+                                pass_fds=(child.fileno(),), stdout=log, stderr=subprocess.STDOUT)
+        child.close()
+        bus.expected_publishers = 1
+        bus.last_check = -math.inf
+        permitted = False
+        reason = ''
+        try:
+            while proc.poll() is None:
+                now = time.monotonic()
+                if stop.is_set() or closing.is_set() or now-heartbeat.value > .45:
+                    reason = '已停止或界面心跳超时'
+                if not reason:
+                    bus.poll()
+                    now = time.monotonic()
+                    problem = bus.health(now)
+                    if stop.is_set() or closing.is_set() or now-heartbeat.value > .45:
+                        reason = '已停止或界面心跳超时'
+                    elif problem and permitted:
+                        reason = problem
+                    elif not problem:
+                        try:
+                            parent.send(struct.pack('=d',now))
+                            permitted = True
+                        except BlockingIOError:
+                            pass
+                        except (BrokenPipeError,ConnectionResetError):
+                            parent.close()
+                if reason or parent.fileno()<0:
+                    parent.close()
+                    break
+                time.sleep(.01)
+        finally:
+            parent.close()  # EOF withdraws enable permission, including on exceptions.
+            proc.wait()
+            bus.expected_publishers = 0
+            bus.last_check = -math.inf
+            bus.link_ok = False
+        report = dest/'result.txt'
+        if proc.returncode or not report.is_file():
+            log.flush()
+            detail = (dest/'控制器.log').read_text(encoding='utf-8',errors='replace').splitlines()
+            raise ValueError('C++ 控制器退出：'+(detail[-1] if detail else str(proc.returncode)))
+        lines = report.read_text(encoding='utf-8').splitlines()
+        outcome = lines[0]
+        if reason and outcome.startswith('上位机已请求停止'):
+            outcome = outcome.replace('上位机已请求停止',reason,1)
+        points, count, hz, max_ms = read_plot(dest/'跟踪.csv', trial)
+        if cfg.record_csv:
+            meta = {'试验编号':dest.name, '开始时间':opened.isoformat(), '试验类型':trial.mode,
+                    '曲线':trial.shape if trial.mode == FORCE else '', '目标':trial.target,
+                    '时长(s)':trial.seconds, '参考起点':lines[1] if count else '',
+                    '结果':outcome, '采样行数':count, '平均控制频率(Hz)':hz,
+                    '最大实测周期(ms)':max_ms, **vars(cfg)}
+            write_meta(dest,meta)
+            if points:
+                save_plot(dest/'跟踪曲线.svg',trial.mode,points)
+        if not closing.is_set():
+            events.put(('plot',(trial.mode,points)))
+        summary = f'{outcome} · {count} 点，平均 {hz:.1f} Hz，最大周期 {max_ms:.2f} ms'
+        if cfg.record_csv:
+            summary += f' · 已保存 {dest.name}/跟踪.csv'
+        return summary
+
+
+def save_plot(path, mode, points):
+    duration = max(.001,points[-1][0])
+    low = min(min(ref,y) for _,ref,y in points)
+    high = max(max(ref,y) for _,ref,y in points)
+    pad = max(.1,(high-low)*.08)
+    low,high = low-pad,high+pad
+    unit = '°' if mode == POSITION else 'N'
+    svg = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 400">',
+           '<rect width="800" height="400" fill="white"/>',
+           f'<text x="18" y="26">{mode} ({unit})</text>',
+           '<text x="520" y="26" fill="#a35312">目标（虚线）</text>',
+           '<text x="660" y="26" fill="#006b65">实测（实线）</text>']
+    for i in range(5):
+        y = 330-i*69
+        svg.extend((f'<path d="M70 {y}H760" stroke="#dce5df"/>',
+                    f'<text x="65" y="{y+4}" text-anchor="end">{low+(high-low)*i/4:.3g}</text>',
+                    f'<text x="{70+i*172.5}" y="355" text-anchor="middle">{duration*i/4:.3g}</text>'))
+    for col,color,dash in ((1,'#a35312','6 4'),(2,'#006b65','none')):
+        coords = ' '.join(f'{70+p[0]/duration*690:.2f},{330-(p[col]-low)/(high-low)*276:.2f}'
+                          for p in points)
+        svg.append(f'<polyline points="{coords}" fill="none" stroke="{color}" stroke-width="2" stroke-dasharray="{dash}"/>')
+    svg.extend(('<text x="385" y="386">时间 (s)</text>','</svg>'))
+    path.write_text('\n'.join(svg),encoding='utf-8')
+
+
 def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
-    bus = recorder = None
-    recording = False
-    phase = '观察'
-    trial = None
+    bus = None
     result = ''
-    started = armed = previous = time.monotonic()
     last_update = 0.
-    last_angle = None
-    start_value = math.nan
-    stopped_at = -math.inf
-    last_stop = -math.inf
-
-    def disable(reason):
-        nonlocal phase, result, recording, stopped_at
-        stopped_at = time.monotonic()
-        phase = '停止中'
-        result = reason
-        bus.send(0., False)
-        if recording:
-            recorder.finish(reason)
-            recording = False
-
+    last_trial_end = -math.inf
     try:
         bus = TrackingBus(cfg)
-        recorder = TrialCsv(events)
-        deadline = sleep_started = previous = time.monotonic()
-        while True:
-            poll_started = time.monotonic()
+        while not closing.is_set() and time.monotonic()-heartbeat.value < 2:
             bus.poll()
             now = time.monotonic()
-            health = bus.health(now)
-            age = cfg.feedback_timeout_ms / 1000
-            active = phase in ('确认使能', '跟踪中')
-            interrupted = stop.is_set() or closing.is_set() or now - heartbeat.value > .45
-            if active and last_angle is not None and abs(bus.angle - last_angle) > math.pi:
-                health = '机械角度发生跳变'
-            if now - bus.position_time <= age:
-                last_angle = bus.angle
-            if stop.is_set():
-                last_stop = now
-            interval = now - previous
-            reason = health or ('已停止' if interrupted else '')
-            if active and interval > .05:
-                timing = f'控制周期超时：实测 {interval*1000:.1f} ms，阈值 50 ms'
-                timing += (f'（上轮处理 {(sleep_started-previous)*1000:.1f}，'
-                           f'等待 {(poll_started-sleep_started)*1000:.1f}，'
-                           f'本轮读反馈 {(now-poll_started)*1000:.1f} ms）')
-                reason = f'{reason} · {timing}' if reason else timing
-            if active and (reason or (recording and recorder.error)):
-                disable(reason or recorder.error)
-            if closing.is_set() or now - heartbeat.value > 2:
-                break
-
-            # Discard queued starts on a stop, even when it preceded driver acknowledgement.
-            cancel_pending = stop.is_set()
-            stop.clear()
-            if phase == '准备使能':
-                # Settings may have been fsynced while disabled. Revalidate the
-                # request and fresh feedback before issuing the first enable.
-                try:
-                    if interrupted or cancel_pending or now - start_request_time >= .4:
-                        raise ValueError('启动已取消或请求过期，请重新开始')
-                    if health or bus.enabled or bus.pattern != 0:
-                        raise ValueError(health or '请等待驱动失能')
-                    start_value = bus.force if trial.mode == FORCE else math.degrees(bus.angle)
-                    trial.validate(cfg, start_value)
-                    armed = now
-                    phase = '确认使能'
-                except ValueError as exc:
-                    phase = '观察'
-                    result = str(exc)
+            problem = bus.health(now)
+            if bus.enabled or bus.pattern != 0:
+                problem = problem or '等待驱动确认失能'
             try:
                 action, issued, value = commands.get_nowait()
             except Empty:
                 action = None
             if action:
                 try:
-                    if phase != '观察' or bus.enabled:
+                    if bus.enabled:
                         raise ValueError('请等待驱动失能')
                     if action == 'device':
                         select_device(path, cfg, *value)
-                        events.put(('device', None))
+                        events.put(('device',None))
                         break
                     if action == 'settings':
-                        save(path, value)
+                        save(path,value)
                         cfg = bus.rig = value
-                        events.put(('settings', cfg))
-                        result = '设置已保存'
-                    elif (action == 'start' and not cancel_pending and not interrupted
-                          and last_stop < issued and now-issued < .4):
-                        if health or bus.pattern != 0:
-                            raise ValueError(health or '请等待电机进入停止状态')
-                        trial, gains, record_csv = value
-                        if record_csv and not recorder.ready.is_set():
-                            raise ValueError('上一份 CSV 正在后台保存，请稍后开始')
-                        start_value = bus.force if trial.mode == FORCE else math.degrees(bus.angle)
-                        candidate = replace(cfg.with_gains(trial.mode, gains), record_csv=int(record_csv))
-                        trial.validate(candidate, start_value)
+                        events.put(('settings',cfg))
+                    elif action == 'start':
+                        if problem or stop.is_set() or issued<=last_trial_end or now-issued >= .4 or now-heartbeat.value>.45:
+                            raise ValueError(problem or '启动请求已取消或过期')
+                        trial,gains,record = value
+                        trial.validate(cfg, bus.force if trial.mode==FORCE else math.degrees(bus.angle))
+                        candidate = replace(cfg.with_gains(trial.mode,gains),record_csv=int(record))
                         if candidate != cfg:
-                            save(path, candidate)
+                            save(path,candidate)
                             cfg = bus.rig = candidate
-                            events.put(('settings', cfg))
-                        pid = VelocityPID(gains)
-                        start_request_time = issued
-                        phase = '准备使能'
-                        result = ''
-                except (ValueError, OSError) as exc:
-                    events.put(('info', str(exc)))
-
-            target = None
-            if phase == '停止中':
-                bus.send(0., False)
-                if (not bus.enabled and bus.pattern == 0 and min(bus.ct, bus.st) > stopped_at
-                        and max(now-bus.ct, now-bus.st) <= age):
-                    phase = '观察'
-            elif phase == '确认使能':
-                if stop.is_set() or closing.is_set():
-                    disable('已停止')
-                elif now - armed > .6:
-                    disable(f'驱动未确认使能：已等待 {(now-armed)*1000:.1f} ms，阈值 600 ms')
-                else:
-                    bus.send(0., True)
-                if phase == '确认使能' and bus.enabled and bus.pattern == 2 and min(bus.st, bus.ct) > armed:
-                    started = now
-                    phase = '跟踪中'
-                    events.put(('started', (trial, start_value, started)))
-                    if cfg.record_csv:
-                        trial_folder = Path(folder) / datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-                        meta = {'试验编号': trial_folder.name, '开始时间': datetime.now().isoformat(),
-                                '试验类型': trial.mode, '曲线': trial.shape if trial.mode == FORCE else '',
-                                '目标': trial.target, '时长(s)': trial.seconds,
-                                '参考起点': start_value, '结果': '进行中', **vars(cfg)}
-                        recorder.start(trial_folder, meta)
-                        recording = True
-            elif phase == '跟踪中':
-                elapsed = now - started
-                if not bus.enabled or bus.pattern != 2:
-                    disable('驱动运行状态丢失')
-                else:
-                    elapsed = min(trial.seconds, elapsed)
-                    target = trial.reference(elapsed, start_value)
-                    done = elapsed >= trial.seconds
-                    speed = 0. if done else trial.command(target, bus.angle, bus.force, cfg, pid, now-previous)
-                    command_age = time.monotonic() - now
-                    if stop.is_set():
-                        disable('已停止')
-                    elif command_age > .04:
-                        disable(f'指令发送前超时：实测 {command_age*1000:.1f} ms，阈值 40 ms')
-                    else:
-                        bus.send(speed, not done)
-                    if recording:
-                        row = (elapsed, target if trial.mode == POSITION else '', math.degrees(bus.angle),
-                               target if trial.mode == FORCE else '', bus.force, bus.raw, speed,
-                               cfg.motor_id, cfg.sensor, trial.mode, *gains)
-                        if not recorder.sample(row):
-                            disable('CSV 缓冲区已满，本次记录提前结束')
-                    if done and phase == '跟踪中':
-                        disable('已完成')
-            if now - last_update >= .05:
+                            events.put(('settings',cfg))
+                        events.put(('native_start',None))
+                        try:
+                            result = perform_trial(bus,cfg,trial,folder,events,stop,closing,heartbeat)
+                        finally:
+                            last_trial_end = time.monotonic()
+                            events.put(('native_end',None))
+                        last_update = 0.
+                        continue
+                except (OSError, ValueError) as exc:
+                    result = str(exc)
+                    events.put(('info',result))
+            stop.clear()
+            if now-last_update>=.05:
+                age = cfg.feedback_timeout_ms*.001
                 angle = math.degrees(bus.angle) if now-bus.position_time <= age else math.nan
-                raw = bus.raw if now-bus.ft <= age else math.nan
-                sample = (phase, health, result, angle, raw, cfg.force(raw), target,
-                          trial.mode if trial else '', now, bus.sequence)
+                raw = bus.raw if now-bus.ft<=age else math.nan
                 try:
-                    updates.put_nowait(sample)
+                    updates.put_nowait(('观察',problem,result,angle,raw,cfg.force(raw),None,'',now,bus.sequence))
                 except Full:
                     pass
-                last_update = now
-            previous = now
-            sleep_started = time.monotonic()
-            deadline += .01
-            if deadline < sleep_started:
-                # Skip missed ticks. Never replay a backlog of velocity commands.
-                missed = math.floor((sleep_started-deadline) / .01) + 1
-                deadline += missed * .01
-            time.sleep(max(0., deadline-sleep_started))
+                last_update=now
+            time.sleep(.005)
     except Exception as exc:
-        events.put(('fatal', str(exc)))
+        events.put(('fatal',str(exc)))
     finally:
-        try:
-            if bus is not None:
-                if phase != '观察':
-                    for _ in range(15):
-                        try:
-                            bus.send(0., False)
-                        except Exception:
-                            break
-                        time.sleep(.01)
-                bus.close()
-        finally:
-            if recorder is not None:
-                if recording:
-                    recorder.finish('中断')
-                recorder.close()
+        if bus:
+            bus.close()
+

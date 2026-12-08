@@ -35,7 +35,9 @@ for name in stm32_driver/stm_bridge_cpp robstride_driver/robstride_driver_node s
     esac
 done
 nodes=$(ros2 node list)
-if grep -Eq '^/(robstride_driver_node|sol_bench_control|sol_bench_observer)$' <<< "$nodes"; then
+export SOL_TRACKING_BINARY="$(ros2 pkg prefix robstride_driver)/lib/robstride_driver/sol_tracking_1khz"
+[[ -x "$SOL_TRACKING_BINARY" ]] || { echo "请重新编译 robstride_driver，缺少 C++ 1000 Hz 控制器"; exit 1; }
+if grep -Eq '^/(robstride_driver_node|sol_native_tracking|sol_bench_control|sol_bench_observer)$' <<< "$nodes"; then
     echo '请在旧上位机和电机驱动终端按 Ctrl+C，退出后再启动。' >&2
     exit 1
 fi
@@ -68,7 +70,7 @@ fi
 while true; do
     "$driver" --ros-args -p "can_interface:=$iface" -p "master_id:=$master_id" \
         -p "bench_channel:=$channel" -p "motor_${channel}_id:=$motor_id" \
-        -p enable_on_start:=false -p control_rate_hz:=100.0 >>"$logs/motor.log" 2>&1 &
+        -p enable_on_start:=false -p control_rate_hz:=1000.0 -p max_velocity:=0.2 >>"$logs/motor.log" 2>&1 &
     motor_pid=$!
     children+=("$motor_pid")
     status=0

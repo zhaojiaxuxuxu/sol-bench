@@ -190,6 +190,14 @@ private:
     const ankle_interfaces::msg::MotorCommand::SharedPtr msg)
   {
     if (!configured_[index]) return;
+    if (bench_mode_ && msg->enable) {
+      const double age_ms = (now()-rclcpp::Time(msg->header.stamp)).seconds()*1000.;
+      if (age_ms < 0 || age_ms > get_parameter("command_timeout_ms").as_double()) {
+        runtime_[index].target.store(0.0);
+        runtime_[index].requested_enable.store(false);
+        return;
+      }
+    }
     const uint8_t expected_mode = index < 2
       ? ankle_interfaces::msg::MotorCommand::MODE_VELOCITY
       : ankle_interfaces::msg::MotorCommand::MODE_CURRENT;
