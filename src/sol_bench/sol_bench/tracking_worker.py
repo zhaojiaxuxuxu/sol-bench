@@ -198,7 +198,7 @@ def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
                 angle = math.degrees(bus.angle) if now-bus.position_time <= age else math.nan
                 raw = bus.raw if now-bus.ft <= age else math.nan
                 sample = (phase, health, result, angle, raw, cfg.force(raw), target,
-                          trial.mode if trial else '', now)
+                          trial.mode if trial else '', now, bus.sequence)
                 try:
                     updates.put_nowait(sample)
                 except Full:

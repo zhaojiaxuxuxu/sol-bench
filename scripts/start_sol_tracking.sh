@@ -39,9 +39,6 @@ if grep -Eq '^/(robstride_driver_node|sol_bench_control|sol_bench_observer)$' <<
     echo '请在旧上位机和电机驱动终端按 Ctrl+C，退出后再启动。' >&2
     exit 1
 fi
-if ! grep -qx '/stm32_bridge_node' <<< "$nodes"; then
-    [[ -r "$port" && -w "$port" ]] || { echo "请检查 STM32 USB 连接和当前用户对 $port 的读写权限。" >&2; exit 1; }
-fi
 link=$(ip -details link show dev "$iface")
 if grep -Eq '<([^>]*,)?UP(,[^>]*)?>' <<< "$link"; then
     grep -Eq 'bitrate 1000000([[:space:]]|$)' <<< "$link" || { echo "$iface 已启用，请核对当前波特率。台架使用 1 Mbit/s。" >&2; exit 1; }
@@ -62,8 +59,11 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 if ! grep -qx '/stm32_bridge_node' <<< "$nodes"; then
+    echo "自动打开 STM32 数据接收，等待 $port"
     "$bridge" --ros-args -p "port:=$port" >"$logs/stm32.log" 2>&1 &
     children+=("$!")
+else
+    echo '使用运行中的 STM32 采集节点，窗口将显示实时收包状态。'
 fi
 while true; do
     "$driver" --ros-args -p "can_interface:=$iface" -p "master_id:=$master_id" \

@@ -205,7 +205,6 @@ STM32BridgeNode::STM32BridgeNode() : Node("stm32_bridge_node"), serial_fd_(-1), 
 {
     this->declare_parameter<std::string>("port", "/dev/ttyACM0");
     this->declare_parameter<int>("debug_publish_divider", 10);
-    std::string port_name = this->get_parameter("port").as_string();
     const int debug_publish_divider =
         this->get_parameter("debug_publish_divider").as_int();
     debug_publish_divider_ = static_cast<uint32_t>(std::max(1, debug_publish_divider));
@@ -223,12 +222,6 @@ STM32BridgeNode::STM32BridgeNode() : Node("stm32_bridge_node"), serial_fd_(-1), 
     pub_tension1_ = this->create_publisher<std_msgs::msg::Float64>("/stm32/tension1", debug_qos);
     pub_tension2_ = this->create_publisher<std_msgs::msg::Float64>("/stm32/tension2", debug_qos);
 
-    if (!init_serial_port(port_name)) {
-        RCLCPP_ERROR(this->get_logger(), "Serial initialization failed for %s: %s",
-                     port_name.c_str(), strerror(errno));
-        rclcpp::shutdown();
-        return;
-    }
 
     timer_ = this->create_wall_timer(
         std::chrono::seconds(1),
@@ -281,8 +274,20 @@ void STM32BridgeNode::serial_read_loop()
     bool have_last_sequence = false;
     uint32_t last_sequence = 0;
     uint32_t last_timestamp_us = 0;
+    const auto port_name = this->get_parameter("port").as_string();
 
     while (running_ && rclcpp::ok()) {
+        if (serial_fd_ < 0) {
+            if (!init_serial_port(port_name)) {
+                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                    "Waiting for STM32 on %s: %s", port_name.c_str(), strerror(errno));
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                continue;
+            }
+            buf_len = 0;
+            have_last_sequence = false;
+            RCLCPP_INFO(get_logger(), "Receiving STM32 USB on %s", port_name.c_str());
+        }
         // Keep the read thread interruptible even when the MCU stops sending.
         pollfd port_event{serial_fd_, POLLIN, 0};
         const int ready = poll(&port_event, 1, 100);
@@ -387,18 +392,6 @@ void STM32BridgeNode::serial_read_loop()
             RCLCPP_WARN(this->get_logger(), "STM32 serial disconnected; reconnecting");
             close(serial_fd_);
             serial_fd_ = -1;
-            const std::string port_name = this->get_parameter("port").as_string();
-
-            // ??????
-            while (running_ && rclcpp::ok()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                if (init_serial_port(port_name)) {
-                    buf_len = 0;
-                    have_last_sequence = false;
-                    RCLCPP_INFO(this->get_logger(), "STM32 serial reconnected");
-                    break;
-                }
-            }
         } else {
             // n < 0
             if (errno == EAGAIN || errno == EWOULDBLOCK) {

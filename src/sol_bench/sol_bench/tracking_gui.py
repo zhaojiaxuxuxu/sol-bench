@@ -15,10 +15,10 @@ from .tracking_worker import run
 def display(value, unit=''):
     return f'{value:.3f}{unit}' if math.isfinite(value) else '等待数据'
 
-def field(parent, label, value, row):
-    ttk.Label(parent, text=label).grid(row=row, column=0, sticky='w', padx=5, pady=4)
+def field(parent, label, value, row, column=0):
+    ttk.Label(parent, text=label).grid(row=row, column=column, sticky='w', padx=5, pady=4)
     var = tk.StringVar(value=str(value))
-    ttk.Entry(parent, textvariable=var, width=14).grid(row=row, column=1, sticky='w')
+    ttk.Entry(parent, textvariable=var, width=12).grid(row=row, column=column+1, sticky='w')
     return var
 
 class Window:
@@ -36,7 +36,9 @@ class Window:
         self.restart = False
         root.title('SOL · 电机跟踪台')
         root.minsize(670, 480)
-        root.geometry('900x570')
+        width = min(960, root.winfo_screenwidth()-30)
+        height = min(660, root.winfo_screenheight()-85)
+        root.geometry(f'{max(670,width)}x{max(480,height)}')
         header = tk.Frame(root, bg='#173630')
         header.pack(fill='x')
         tk.Label(header, text='SOL   /   电机跟踪台', fg='white', bg='#173630',
@@ -58,6 +60,20 @@ class Window:
         self.sensor_box.pack(side='left', padx=4)
         self.switch = ttk.Button(devices, text='应用设备', command=self.apply_device)
         self.switch.pack(side='left')
+        self.usb_status = tk.StringVar(value='STM32 · 等待数据')
+        self.last_sequence = None
+        self.last_usb = -math.inf
+        ttk.Label(devices, textvariable=self.usb_status).pack(side='right', padx=4)
+        limits = ttk.LabelFrame(body, text='绝对位置限位与拉力换算', padding=3)
+        limits.pack(fill='x', pady=(0, 5))
+        self.low = field(limits, '位置下限 (°)', self.cfg.angle_min_deg, 0)
+        self.high = field(limits, '位置上限 (°)', self.cfg.angle_max_deg, 0, 2)
+        ttk.Button(limits, text='保存位置范围', command=self.save_range).grid(row=0,column=4,padx=6)
+        self.cap = field(limits, '拉力上限 (N)', self.cfg.max_force_n or '', 1)
+        self.factor = field(limits, '换算系数 k', self.cfg.newton_per_raw or '', 1, 2)
+        ttk.Button(limits, text='保存全部限值', command=self.save_limits).grid(row=1,column=4,padx=6)
+        self.conversion = tk.StringVar(value='拉力 (N) = 原始值 × k')
+        ttk.Label(limits, textvariable=self.conversion).grid(row=2,column=0,columnspan=5,sticky='w',padx=5)
         readings = ttk.Frame(body)
         readings.pack(fill='x', pady=(0, 7))
         self.readings = []
@@ -70,11 +86,19 @@ class Window:
             tk.Label(box, textvariable=var, font=('', 18, 'bold'), fg='#165d50', bg=box['bg']).pack(anchor='w')
             self.readings.append(var)
         middle = ttk.Frame(body)
-        middle.pack(fill='both', expand=True)
         self.chart = tk.Canvas(middle, width=390, height=170, background='white', highlightthickness=0)
         self.chart.pack(side='left', fill='both', expand=True, padx=(0,8))
-        trial = ttk.LabelFrame(middle, text='跟踪设置', padding=8)
-        trial.pack(side='right', fill='y')
+        controls = ttk.Frame(middle)
+        controls.pack(side='right', fill='y')
+        viewport = tk.Canvas(controls, width=240, height=1, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(controls, orient='vertical', command=viewport.yview)
+        scrollbar.pack(side='right', fill='y')
+        viewport.pack(side='left', fill='both', expand=True)
+        viewport.configure(yscrollcommand=scrollbar.set)
+        trial = ttk.LabelFrame(viewport, text='跟踪设置', padding=6)
+        viewport.create_window(0, 0, window=trial, anchor='nw')
+        trial.bind('<Configure>', lambda _: viewport.configure(
+            width=trial.winfo_reqwidth(), scrollregion=viewport.bbox('all')))
         self.mode = tk.StringVar(value=FORCE)
         self.shape = tk.StringVar(value=PEAK)
         self.choices = ttk.Combobox(trial, state='readonly', values=(POSITION, FORCE),
@@ -107,18 +131,11 @@ class Window:
             self.pid_inputs.append(entry)
         self.save_pid = ttk.Button(trial, text='保存 PID 和前馈', command=self.store_pid)
         self.save_pid.grid(row=10,columnspan=2,sticky='ew',pady=4)
-        limits = ttk.LabelFrame(body, text='限位与换算', padding=6)
-        limits.pack(fill='x', pady=8)
-        self.low = field(limits, '位置下限 (°)', self.cfg.angle_min_deg, 0)
-        self.high = field(limits, '位置上限 (°)', self.cfg.angle_max_deg, 1)
-        self.cap = field(limits, '拉力上限 (N)', self.cfg.max_force_n or '', 2)
-        self.factor = field(limits, '换算系数 k', self.cfg.newton_per_raw or '', 3)
-        ttk.Label(limits, text='拉力 (N) = '+self.cfg.sensor+' 原始值 × k').grid(row=0, column=2, padx=12)
-        ttk.Button(limits, text='保存设置', command=self.save_limits).grid(row=1,column=2,sticky='w',padx=12)
         self.notice = tk.StringVar()
         self.health = tk.StringVar()
         ttk.Label(body, textvariable=self.health, wraplength=650).pack(anchor='w')
         ttk.Label(body, textvariable=self.notice, wraplength=650).pack(anchor='w')
+        middle.pack(fill='both', expand=True)
         menu = tk.Menu(root)
         device = tk.Menu(menu, tearoff=False)
         device.add_command(label='收绳方向…', command=self.confirm_direction)
@@ -212,6 +229,15 @@ class Window:
         except ValueError as exc:
             self.notice.set(str(exc))
 
+    def save_range(self):
+        try:
+            low, high = float(self.low.get()), float(self.high.get())
+            if not (math.isfinite(low) and math.isfinite(high) and low < high):
+                raise ValueError('位置下限必须小于上限，单位为度')
+            self.settings(replace(self.cfg, angle_min_deg=low, angle_max_deg=high))
+        except ValueError as exc:
+            self.notice.set(str(exc))
+
     def confirm_direction(self):
         if self.phase != '观察' or self.pending or self.read_only:
             return
@@ -300,9 +326,20 @@ class Window:
         try:
             while True:
                 (self.phase, problem, result, angle, self.raw, force,
-                 ref, mode, self.stamp) = self.updates.get_nowait()
+                 ref, mode, self.stamp, sequence) = self.updates.get_nowait()
+                if sequence is not None and sequence != self.last_sequence:
+                    self.last_sequence = sequence
+                    self.last_usb = self.stamp
+                # The settings acknowledgement and samples arrive on separate queues.
+                # Render the reading and its formula with the same confirmed coefficient.
+                force = self.cfg.force(self.raw)
                 force_text = display(force) if self.cfg.newton_per_raw else '待标定'
                 self.angle, self.force = angle, force
+                if math.isfinite(self.raw) and math.isfinite(force):
+                    self.conversion.set(f'{self.cfg.sensor} 原始值 {self.raw:.3f} × k ({self.cfg.newton_per_raw:g}) = {force:.3f} N')
+                else:
+                    self.conversion.set(f'拉力 (N) = {self.cfg.sensor} 原始值 × k　' +
+                                        ('等待新的拉力数据' if self.cfg.newton_per_raw else '请填写已确认的换算系数'))
                 for var, text in zip(self.readings,(display(angle),force_text,display(self.raw))):
                     var.set(text)
                 self.health.set(' · '.join(filter(None, [self.phase, problem, result])))
@@ -326,7 +363,10 @@ class Window:
                 self.draw()
         except Empty:
             pass
+        receiving = time.monotonic() - self.last_usb < .5
+        self.usb_status.set('STM32 · 正在收包' if receiving else 'STM32 · 等待数据')
         if time.monotonic() - self.stamp > .4:
+            self.conversion.set(f'拉力 (N) = {self.cfg.sensor} 原始值 × k　等待新数据')
             self.start.config(state='disabled')
             for var in self.readings:
                 var.set('等待实时反馈')
