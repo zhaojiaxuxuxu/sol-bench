@@ -1,5 +1,4 @@
 """Motor writes run outside Tk's event loop. Only the configured ROS driver can actuate."""
-import csv
 import math
 import socket
 import struct
@@ -10,7 +9,7 @@ from pathlib import Path
 from queue import Empty, Full
 from .transport import Transport
 from .tracking_model import FORCE, POSITION, VelocityPID, save, select_device
-from .record import write_meta
+from .tracking_csv import TrialCsv
 
 class TrackingBus(Transport):
     def __init__(self, cfg):
@@ -73,7 +72,8 @@ class TrackingBus(Transport):
         super().close()
 
 def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
-    bus = log = None
+    bus = recorder = None
+    recording = False
     phase = '观察'
     trial = None
     result = ''
@@ -85,20 +85,18 @@ def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
     last_stop = -math.inf
 
     def disable(reason):
-        nonlocal phase, result, log, stopped_at
+        nonlocal phase, result, recording, stopped_at
         stopped_at = time.monotonic()
         phase = '停止中'
         result = reason
         bus.send(0., False)
-        if log is not None:
-            log.close()
-            log = None
-            meta['结果'] = reason
-            write_meta(trial_folder, meta)
-            result = f'{reason} · 已保存 {trial_folder.name}/跟踪.csv'
+        if recording:
+            recorder.finish(reason)
+            recording = False
 
     try:
         bus = TrackingBus(cfg)
+        recorder = TrialCsv(events)
         while True:
             bus.poll()
             now = time.monotonic()
@@ -112,8 +110,13 @@ def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
                 last_angle = bus.angle
             if stop.is_set():
                 last_stop = now
-            if active and (health or interrupted or now - previous > .05):
-                disable(health or ('已停止' if interrupted else '控制周期超时'))
+            interval = now - previous
+            reason = health or ('已停止' if interrupted else '')
+            if active and interval > .05:
+                timing = f'控制周期超时：实测 {interval*1000:.1f} ms，阈值 50 ms'
+                reason = f'{reason} · {timing}' if reason else timing
+            if active and (reason or (recording and recorder.error)):
+                disable(reason or recorder.error)
             if closing.is_set() or now - heartbeat.value > 2:
                 break
 
@@ -142,6 +145,8 @@ def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
                         if health or bus.pattern != 0:
                             raise ValueError(health or '请等待电机进入停止状态')
                         trial, gains, record_csv = value
+                        if record_csv and not recorder.ready.is_set():
+                            raise ValueError('上一份 CSV 正在后台保存，请稍后开始')
                         start_value = bus.force if trial.mode == FORCE else math.degrees(bus.angle)
                         candidate = replace(cfg.with_gains(trial.mode, gains), record_csv=int(record_csv))
                         trial.validate(candidate, start_value)
@@ -165,41 +170,42 @@ def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
             elif phase == '确认使能':
                 bus.send(0., True)
                 if now - armed > .6:
-                    disable('驱动未确认使能')
+                    disable(f'驱动未确认使能：已等待 {(now-armed)*1000:.1f} ms，阈值 600 ms')
                 elif bus.enabled and bus.pattern == 2 and min(bus.st, bus.ct) > armed:
                     started = now
                     phase = '跟踪中'
                     events.put(('started', (trial, start_value, started)))
                     if cfg.record_csv:
                         trial_folder = Path(folder) / datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-                        trial_folder.mkdir(parents=True)
                         meta = {'试验编号': trial_folder.name, '开始时间': datetime.now().isoformat(),
                                 '试验类型': trial.mode, '曲线': trial.shape if trial.mode == FORCE else '',
                                 '目标': trial.target, '时长(s)': trial.seconds,
                                 '参考起点': start_value, '结果': '进行中', **vars(cfg)}
-                        write_meta(trial_folder, meta)
-                        log = (trial_folder / '跟踪.csv').open('x', newline='', encoding='utf-8-sig')
-                        writer = csv.writer(log)
-                        writer.writerow(['时间(s)', '目标角度(°)', '实测角度(°)', '目标拉力(N)',
-                                         '实测拉力(N)', '传感器原值', '指令速度(rad/s)', '电机CAN ID',
-                                         '拉力通道', '跟踪模式', 'Kp', 'Ki', 'Kd', '速度前馈(rad/s)'])
+                        recorder.start(trial_folder, meta)
+                        recording = True
             elif phase == '跟踪中':
                 elapsed = now - started
                 if not bus.enabled or bus.pattern != 2:
                     disable('驱动运行状态丢失')
-                elif stop.is_set() or time.monotonic()-now > .04:
-                    disable('停止请求或控制超时')
                 else:
                     elapsed = min(trial.seconds, elapsed)
                     target = trial.reference(elapsed, start_value)
                     done = elapsed >= trial.seconds
                     speed = 0. if done else trial.command(target, bus.angle, bus.force, cfg, pid, now-previous)
-                    bus.send(speed, not done)
-                    if log is not None:
-                        writer.writerow([elapsed, target if trial.mode == POSITION else '', math.degrees(bus.angle),
-                                         target if trial.mode == FORCE else '', bus.force, bus.raw, speed,
-                                         cfg.motor_id, cfg.sensor, trial.mode, *gains])
-                    if done:
+                    command_age = time.monotonic() - now
+                    if stop.is_set():
+                        disable('已停止')
+                    elif command_age > .04:
+                        disable(f'指令发送前超时：实测 {command_age*1000:.1f} ms，阈值 40 ms')
+                    else:
+                        bus.send(speed, not done)
+                    if recording:
+                        row = (elapsed, target if trial.mode == POSITION else '', math.degrees(bus.angle),
+                               target if trial.mode == FORCE else '', bus.force, bus.raw, speed,
+                               cfg.motor_id, cfg.sensor, trial.mode, *gains)
+                        if not recorder.sample(row):
+                            disable('CSV 缓冲区已满，本次记录提前结束')
+                    if done and phase == '跟踪中':
                         disable('已完成')
             if now - last_update >= .05:
                 angle = math.degrees(bus.angle) if now-bus.position_time <= age else math.nan
@@ -216,16 +222,18 @@ def run(cfg, path, folder, commands, updates, events, stop, closing, heartbeat):
     except Exception as exc:
         events.put(('fatal', str(exc)))
     finally:
-        if bus is not None:
-            if phase != '观察':
-                for _ in range(15):
-                    try:
-                        bus.send(0., False)
-                    except Exception:
-                        break
-                    time.sleep(.01)
-            bus.close()
-        if log is not None:
-            log.close()
-            meta['结果'] = '中断'
-            write_meta(trial_folder, meta)
+        try:
+            if bus is not None:
+                if phase != '观察':
+                    for _ in range(15):
+                        try:
+                            bus.send(0., False)
+                        except Exception:
+                            break
+                        time.sleep(.01)
+                bus.close()
+        finally:
+            if recorder is not None:
+                if recording:
+                    recorder.finish('中断')
+                recorder.close()

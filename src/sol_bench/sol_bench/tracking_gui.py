@@ -316,6 +316,9 @@ class Window:
         try:
             while True:
                 event, value = self.events.get_nowait()
+                if event == 'record':
+                    self.notice.set(value)
+                    continue
                 self.pending = False
                 if event == 'device':
                     self.restart = True
