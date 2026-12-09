@@ -11,11 +11,17 @@ source install/setup.bash
 exec 9>"${XDG_RUNTIME_DIR:-/tmp}/sol-tracking-$UID.lock"
 flock -n 9 || { echo '本机已有一个跟踪启动程序在运行。' >&2; exit 1; }
 config="${SOL_CONFIG:-$HOME/.config/sol_bench/sol.ini}"
-hardware=$(python3 - "$config" <<'PY'
+assist=0
+if [[ ${1:-} == --assist ]]; then assist=1; shift; fi
+hardware=$(python3 - "$config" "$assist" <<'PY'
 import sys
-from sol_bench.tracking_model import Settings
-cfg = Settings.load(sys.argv[1])
-print(cfg.can_interface, cfg.channel, cfg.motor_id, cfg.master_id, sep='\n')
+import math
+from sol_bench.tracking_model import Settings, read_ini
+cfg = Settings.load(sys.argv[1], allow_current=sys.argv[2]=='1')
+limit = read_ini(sys.argv[1]).getfloat('assist','max_current_a',fallback=0.) if cfg.channel==3 else 0.
+if not math.isfinite(limit) or (cfg.channel==3 and limit<=0):
+    sys.exit('请配置实测允许的正电流上限 [assist] max_current_a')
+print(cfg.can_interface, cfg.channel, cfg.motor_id, cfg.master_id, limit, sep='\n')
 PY
 )
 mapfile -t hw <<< "$hardware"
@@ -40,6 +46,11 @@ export SOL_TRACKING_BINARY="$(ros2 pkg prefix robstride_driver)/lib/robstride_dr
 if grep -Eq '^/(robstride_driver_node|sol_native_tracking|sol_bench_control|sol_bench_observer)$' <<< "$nodes"; then
     echo '请在旧上位机和电机驱动终端按 Ctrl+C，退出后再启动。' >&2
     exit 1
+fi
+if (( assist )); then
+    gui="$(ros2 pkg prefix sol_bench)/lib/sol_bench/phase_assist"
+    [[ -x "$gui" ]] || { echo '请重新编译 sol_bench'; exit 1; }
+    ros2 pkg prefix ankle_perception >/dev/null
 fi
 link=$(ip -details link show dev "$iface")
 if grep -Eq '<([^>]*,)?UP(,[^>]*)?>' <<< "$link"; then
@@ -67,10 +78,14 @@ if ! grep -qx '/stm32_bridge_node' <<< "$nodes"; then
 else
     echo '使用运行中的 STM32 采集节点，窗口将显示实时收包状态。'
 fi
+if (( assist )) && ! grep -qx '/ankle_perception' <<< "$nodes"; then
+    ros2 launch ankle_perception perception_only.launch.py terrain:=flat start_bridge:=false >"$logs/phase.log" 2>&1 &
+    children+=("$!")
+fi
 while true; do
     "$driver" --ros-args -p "can_interface:=$iface" -p "master_id:=$master_id" \
         -p "bench_channel:=$channel" -p "motor_${channel}_id:=$motor_id" \
-        -p enable_on_start:=false -p control_rate_hz:=200.0 -p max_velocity:=0.2 >>"$logs/motor.log" 2>&1 &
+        -p "max_current:=${hw[4]}" -p enable_on_start:=false -p control_rate_hz:=200.0 -p max_velocity:=0.2 >>"$logs/motor.log" 2>&1 &
     motor_pid=$!
     children+=("$motor_pid")
     status=0

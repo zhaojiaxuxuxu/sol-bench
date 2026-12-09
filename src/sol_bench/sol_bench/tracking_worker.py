@@ -17,8 +17,8 @@ from .tracking_model import FORCE, POSITION, save, select_device
 from .record import write_meta
 
 class TrackingBus(Transport):
-    def __init__(self, cfg):
-        super().__init__(cfg, publish_commands=False)
+    def __init__(self, cfg, publish_commands=False):
+        super().__init__(cfg, publish_commands=publish_commands)
         self.names.extend((f'motor_{cfg.channel}_configured', 'control_rate_hz', 'bench_channel'))
         self.last_query = self.position_time = -math.inf
         self.position = math.nan
@@ -31,6 +31,19 @@ class TrackingBus(Transport):
         request = 0x91000000 | (cfg.master_id << 8) | cfg.motor_id
         self.frame = struct.Struct('=IB3x8s')
         self.request = self.frame.pack(request, 8, bytes.fromhex('19 70 00 00 00 00 00 00'))
+
+    def fresh_message(self, msg):
+        stamp = msg.header.stamp
+        age = self.node.get_clock().now().nanoseconds - (stamp.sec*10**9 + stamp.nanosec)
+        return 0 <= age <= self.rig.feedback_timeout_ms*10**6
+
+    def sensor_cb(self, msg):
+        if self.fresh_message(msg):
+            super().sensor_cb(msg)
+
+    def state_cb(self, msg):
+        if self.fresh_message(msg):
+            super().state_cb(msg)
 
     def poll(self):
         super().poll()

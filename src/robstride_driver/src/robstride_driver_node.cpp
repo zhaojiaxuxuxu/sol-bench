@@ -54,8 +54,8 @@ public:
     declare_parameter<double>("command_timeout_ms", 60.0);
     const bool enable_on_start = declare_parameter<bool>("enable_on_start", false);
     const int bench_channel = declare_parameter<int>("bench_channel", 0);
-    if (bench_channel < 0 || bench_channel > 2 || (bench_channel && enable_on_start)) {
-      throw std::runtime_error("bench_channel must be 0, 1 or 2; bench starts disabled");
+    if (bench_channel < 0 || bench_channel > 3 || (bench_channel && enable_on_start)) {
+      throw std::runtime_error("bench_channel must be 0, 1, 2 or 3; bench starts disabled");
     }
     bench_mode_ = bench_channel != 0;
 

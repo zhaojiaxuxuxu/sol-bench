@@ -89,10 +89,14 @@ class Transport:
             if len(self.names) >= 7 and (len(val) < 7 or not val[6].bool_value):
                 self.config_ok = False
                 self.config_error = '电机驱动未确认配置成功，请查看驱动终端并核对版本'
-            if len(self.names) == 9 and (len(val) < 9 or val[7].double_value != 200.
+            if len(self.names) >= 9 and (len(val) < 9 or val[7].double_value != 200.
                                          or val[8].integer_value != r.channel):
                 self.config_ok = False
                 self.config_error = '请通过新版脚本启动选定通道的 200 Hz 驱动'
+            if 'max_current' in self.names and (len(val)!=len(self.names) or
+                    val[self.names.index('max_current')].double_value != self.expected_current_limit):
+                self.config_ok=False
+                self.config_error='驱动电流限值与配置不匹配'
         for _ in range(128):
             try: data=self.can.recv(16)
             except BlockingIOError: break
@@ -133,8 +137,12 @@ class Transport:
     def send(self,value,enable):
         m=self.msg_type()
         m.header.stamp=self.node.get_clock().now().to_msg()
-        m.mode=m.MODE_VELOCITY
-        m.velocity=float(value)
+        if self.rig.channel == 3:
+            m.mode=m.MODE_CURRENT
+            m.current=float(value)
+        else:
+            m.mode=m.MODE_VELOCITY
+            m.velocity=float(value)
         m.enable=enable
         self.pub.publish(m)
 

@@ -47,7 +47,7 @@ class Settings:
         return replace(self, **dict(zip((prefix+'_kp',prefix+'_ki',prefix+'_kd',prefix+'_ff'), gains)))
 
     @classmethod
-    def load(cls, path):
+    def load(cls, path, allow_current=False):
         ini = read_ini(path)
         old = ini['sol'] if 'sol' in ini else {}
         new = ini['tracking'] if 'tracking' in ini else {}
@@ -60,7 +60,7 @@ class Settings:
             value = new.get(name, legacy).strip()
             values[name] = type(default)(value) if value else default
         cfg = cls(**values)
-        if (cfg.channel not in (1, 2) or cfg.sensor not in ('tension1', 'tension2')
+        if (cfg.channel not in ((1, 2, 3) if allow_current else (1, 2)) or cfg.sensor not in ('tension1', 'tension2')
                 or not 1 <= cfg.motor_id <= 255 or not 0 <= cfg.master_id <= 255
                 or cfg.motor_id == cfg.master_id or cfg.wind_sign not in (-1, 0, 1)
                 or not all(math.isfinite(x) for x in values.values() if isinstance(x, float))
